@@ -12,9 +12,9 @@ from psycopg.rows import dict_row
 
 from app.queue import enqueue_delivery
 from app.telegram.api import BotAPI
+from app.telegram.membership import ADMINS, membership_status
 
 
-ADMINS = {"administrator", "creator"}
 INVALID_LINK = "Ссылка недействительна. Откройте свежую ссылку из чата группы."
 NOT_MEMBER = "Подключиться могут только участники этой группы."
 
@@ -36,6 +36,8 @@ class Action:
     text: str = ""
     username: str = ""
     token_hash: str = ""
+    membership_checked_at: datetime | None = None
+    is_admin: bool = False
 
 
 def parse_command(update: object) -> Command | None:
@@ -83,14 +85,15 @@ def prepare_action(connection: Connection, bot: BotAPI, command: Command) -> Act
     if link is None:
         return Action("reply", INVALID_LINK)
 
+    checked_at = datetime.now(timezone.utc).replace(microsecond=0)
     member = bot.get_member(link["telegram_chat_id"], command.user_id)
-    status = member["status"]
+    is_admin = member["status"] in ADMINS
     if link["kind"] == "bind":
-        if status not in ADMINS:
+        if not is_admin:
             return Action("reply", "Подтвердить привязку может администратор группы.")
-        return Action("bind", username=bot.username, token_hash=digest)
-    if status in ADMINS or status == "member" or (status == "restricted" and member.get("is_member") is True):
-        return Action(link["kind"], token_hash=digest)
+        return Action("bind", username=bot.username, token_hash=digest, membership_checked_at=checked_at, is_admin=True)
+    if membership_status(member):
+        return Action(link["kind"], token_hash=digest, membership_checked_at=checked_at, is_admin=is_admin)
     return Action("reply", NOT_MEMBER)
 
 
@@ -208,34 +211,58 @@ def apply_action(cursor: Cursor, update_id: int, command: Command, action: Actio
         reply(cursor, update_id, command.chat_id, INVALID_LINK)
         return
 
+    checked_at = action.membership_checked_at
+    if checked_at is None:
+        reply(cursor, update_id, command.chat_id, INVALID_LINK)
+        return
+
     user = store_user(cursor, command.user_id, command.chat_id)
     if action.kind in {"bind", "teacher"}:
+        is_binding = action.kind == "bind"
+        updated = cursor.execute("""
+            UPDATE memberships
+            SET role = %s, state = 'active',
+                telegram_member_at = %s, telegram_member_update_id = %s
+            WHERE id = %s AND (%s OR (state = 'active' AND role = 'student'))
+                AND (telegram_member_at IS NULL OR
+                    (telegram_member_at, telegram_member_update_id) < (%s, %s))
+            RETURNING id
+        """, ("organizer" if is_binding else "teacher", checked_at, update_id, link["member_id"],
+              is_binding, checked_at, update_id)).fetchone()
+        if updated is None:
+            reply(cursor, update_id, command.chat_id, INVALID_LINK)
+            return
         cursor.execute("""
             UPDATE action_tokens SET consumed_at = clock_timestamp() WHERE token_hash = %s
         """, (action.token_hash,))
     if action.kind == "teacher":
-        updated = cursor.execute("""
-            UPDATE memberships SET role = 'teacher' WHERE id = %s AND state = 'active' AND role = 'student'
-            RETURNING id
-        """, (link["member_id"],)).fetchone()
-        text = "Приглашение принято. Вы преподаватель группы." if updated else INVALID_LINK
-        reply(cursor, update_id, command.chat_id, text, mini_app_button() if updated else None)
+        reply(cursor, update_id, command.chat_id, "Приглашение принято. Вы преподаватель группы.", mini_app_button())
         return None
     if action.kind == "bind":
-        cursor.execute("""
-            UPDATE memberships SET role = 'organizer', state = 'active' WHERE id = %s
-        """, (link["member_id"],))
         button = issue_join_button(cursor, link["group_id"], action.username,
                                    datetime.now(timezone.utc) + timedelta(days=1))
         reply(cursor, update_id, link["telegram_chat_id"], "Группа подключена. Откройте бота, чтобы участвовать.",
               button, slot="group")
         reply(cursor, update_id, command.chat_id, "Привязка завершена. Вы организатор группы.", mini_app_button())
     else:
-        cursor.execute("""
-            INSERT INTO memberships (group_id, user_id, role, state, alias)
-            VALUES (%s, %s, 'student', 'active', %s)
-            ON CONFLICT (group_id, user_id) DO UPDATE SET state = 'active'
-        """, (link["group_id"], user, f"Участник-{secrets.token_hex(3)}"))
+        joined = cursor.execute("""
+            INSERT INTO memberships (group_id, user_id, role, state, alias,
+                                     telegram_member_at, telegram_member_update_id)
+            VALUES (%s, %s, 'student', 'active', %s, %s, %s)
+            ON CONFLICT (group_id, user_id) DO UPDATE
+            SET state = 'active', telegram_member_at = EXCLUDED.telegram_member_at,
+                telegram_member_update_id = EXCLUDED.telegram_member_update_id
+            WHERE (memberships.role <> 'organizer' OR memberships.state = 'active' OR %s)
+                AND (memberships.telegram_member_at IS NULL OR
+                    (memberships.telegram_member_at, memberships.telegram_member_update_id)
+                    < (EXCLUDED.telegram_member_at, EXCLUDED.telegram_member_update_id))
+            RETURNING id
+        """, (link["group_id"], user, f"Участник-{secrets.token_hex(3)}", checked_at, update_id,
+              action.is_admin)).fetchone()
+        if joined is None:
+            reply(cursor, update_id, command.chat_id,
+                  "Не удалось подтвердить участие. Откройте свежую ссылку из чата группы.")
+            return
         reply(cursor, update_id, command.chat_id, "Вы подключились к группе.", mini_app_button())
         return link["group_id"]
     return None

@@ -15,17 +15,21 @@ class Job:
     lease_until: datetime
 
 
-def claim_job(connection: Connection, types: tuple[str, ...], lease_seconds: int) -> Job | None:
+def claim_job(
+    connection: Connection, types: tuple[str, ...], lease_seconds: int, *, priority: tuple[str, ...] = (),
+) -> Job | None:
     """Claim one ready job or recover an expired lease in a committed transaction."""
+    priority_order = "CASE WHEN type = ANY (%s) THEN 0 ELSE 1 END, " if priority else ""
+    parameters = (list(types), list(priority), lease_seconds) if priority else (list(types), lease_seconds)
     with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
-        row = cursor.execute("""
+        row = cursor.execute(f"""
             WITH candidate AS (
                 SELECT id FROM jobs
                 WHERE type = ANY (%s) AND (
                     (state = 'queued' AND run_at <= statement_timestamp())
                     OR (state = 'running' AND lease_until <= statement_timestamp())
                 )
-                ORDER BY run_at, id
+                ORDER BY {priority_order}run_at, id
                 LIMIT 1 FOR UPDATE SKIP LOCKED
             )
             UPDATE jobs AS job
@@ -34,7 +38,7 @@ def claim_job(connection: Connection, types: tuple[str, ...], lease_seconds: int
             FROM candidate
             WHERE job.id = candidate.id
             RETURNING job.id, job.type, job.payload, job.lease_until
-        """, (list(types), lease_seconds)).fetchone()
+        """, parameters).fetchone()
     return Job(**row) if row else None
 
 

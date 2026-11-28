@@ -18,7 +18,7 @@ from psycopg.types.json import Jsonb
 from app.ai.grading import Grader
 from app.main import app
 from app.operations import metrics, purge_expired, replay_restored
-from app.queue import claim_job
+from app.queue import claim_job, enqueue_delivery
 from app.telegram.jobs import handle_reply_job, handle_update_job
 from app.telegram.webhook import Update, store_update
 from app.worker import run
@@ -68,6 +68,8 @@ class OperationsTests(unittest.TestCase):
                 OR key LIKE 'telegram_callback:9000000111%%'
         """, (self.group, self.group))
         self.db.execute("DELETE FROM telegram_updates WHERE update_id BETWEEN 900000011100 AND 900000011199")
+        self.db.execute("DELETE FROM telegram_send_limits WHERE chat_id = ANY (%s)", ([CHAT, ADMIN, *STUDENTS],))
+        self.db.execute("UPDATE telegram_send_limits SET next_send_at = clock_timestamp() WHERE chat_id = 0")
         self.db.execute("DELETE FROM study_groups WHERE id = %s", (self.group,))
         self.db.execute("DELETE FROM users WHERE telegram_user_id = ANY (%s)", ([ADMIN, *STUDENTS],))
 
@@ -220,5 +222,107 @@ class OperationsTests(unittest.TestCase):
                   f"grade delivery {sample['grade_delivery_p95_ms']} ms, dashboard {map_p95} ms")
         finally:
             stop.set()
+            worker.join(timeout=6)
+        self.assertFalse(worker.is_alive())
+
+    def test_answer_is_acknowledged_while_a_broadcast_send_is_blocked(self):
+        student = STUDENTS[0]
+        self.member(student)
+        course, ticket, rubric = self.course()
+        prompt = self.assignment(course, ticket, rubric, student)
+        group_day = self.db.execute("""
+            INSERT INTO group_days (course_id, day, state, summary)
+            VALUES (%s, %s, 'summarized', %s) RETURNING id
+        """, (course, self.day, Jsonb({"responded": 0, "active": 1, "meanScore": None}))).fetchone()["id"]
+        with self.db.cursor() as cursor:
+            enqueue_delivery(cursor, "test-delayed-broadcast", "deliver_digest", {
+                "courseId": str(course), "groupDayId": str(group_day), "chatId": CHAT,
+                "day": self.day.isoformat(), "expiresAt": (self.now + timedelta(minutes=10)).isoformat(),
+            })
+
+        broadcast_started, release_broadcast, acknowledgement = Event(), Event(), Event()
+        send = self.bot.send
+
+        def slow_broadcast(payload):
+            if payload["chat_id"] == CHAT:
+                broadcast_started.set()
+                release_broadcast.wait(timeout=12)
+            message_id = send(payload)
+            if payload["chat_id"] == student and payload["text"] == "Ответ принят, проверяем.":
+                acknowledgement.set()
+            return message_id
+
+        self.bot.send = slow_broadcast
+        stop = Event()
+        worker = Thread(target=run, args=(self.url, None, stop, self.bot), daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(broadcast_started.wait(timeout=5))
+            store_update(self.db, Update(update_id=next(self.counter), message={
+                "chat": {"id": student, "type": "private"}, "from": {"id": student},
+                "text": "Синтетический ответ", "reply_to_message": {"message_id": prompt},
+            }))
+            self.assertTrue(acknowledgement.wait(timeout=5), "Acknowledgement waited for the blocked broadcast")
+        finally:
+            stop.set()
+            release_broadcast.set()
+            worker.join(timeout=6)
+        self.assertFalse(worker.is_alive())
+
+    def test_answer_waits_for_an_inflight_prompt_receipt(self):
+        student = STUDENTS[0]
+        self.member(student)
+        course, ticket, rubric = self.course()
+        self.assignment(course, ticket, rubric, student)
+        assignment = self.db.execute("""
+            UPDATE assignments SET dm_message_id = NULL WHERE course_id = %s RETURNING id
+        """, (course,)).fetchone()["id"]
+        prompt_key = f"telegram_prompt:{assignment}"
+        self.addCleanup(self.db.execute, "DELETE FROM jobs WHERE key = %s", (prompt_key,))
+        with self.db.cursor() as cursor:
+            enqueue_delivery(cursor, prompt_key, "telegram_prompt", {"assignmentId": str(assignment)})
+
+        prompt_shown, release_prompt, acknowledgement = Event(), Event(), Event()
+        send = self.bot.send
+        prompt_message_id = 745
+
+        def delayed_prompt_receipt(payload):
+            if payload.get("reply_markup", {}).get("force_reply"):
+                prompt_shown.set()
+                release_prompt.wait(timeout=12)
+                return prompt_message_id
+            message_id = send(payload)
+            if payload["text"] == "Ответ принят, проверяем.":
+                acknowledgement.set()
+            return message_id
+
+        self.bot.send = delayed_prompt_receipt
+        stop = Event()
+        worker = Thread(target=run, args=(self.url, None, stop, self.bot), daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(prompt_shown.wait(timeout=5))
+            update_id = next(self.counter)
+            store_update(self.db, Update(update_id=update_id, message={
+                "chat": {"type": "private", "id": student}, "from": {"id": student},
+                "text": "Ответ на новый билет", "reply_to_message": {"message_id": prompt_message_id},
+            }))
+            until = monotonic() + 5
+            deferred = False
+            while monotonic() < until:
+                row = self.db.execute("""
+                    SELECT j.run_at > u.received_at AS deferred FROM jobs AS j
+                    JOIN telegram_updates AS u ON u.update_id = %s WHERE j.key = %s
+                """, (update_id, f"telegram_update:{update_id}")).fetchone()
+                if row["deferred"]:
+                    deferred = True
+                    break
+                sleep(0.05)
+            self.assertTrue(deferred, "Unmatched reply was processed before the prompt receipt")
+            release_prompt.set()
+            self.assertTrue(acknowledgement.wait(timeout=5), "The deferred reply was not accepted")
+        finally:
+            stop.set()
+            release_prompt.set()
             worker.join(timeout=6)
         self.assertFalse(worker.is_alive())

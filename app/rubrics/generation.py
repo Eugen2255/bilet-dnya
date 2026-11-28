@@ -8,6 +8,7 @@ from psycopg.types.json import Jsonb
 
 from app.ai.client import ModelError
 from app.imports.service import finish_job, lease_is_current
+from app.operations import record_error
 from app.queue import Job, enqueue_delivery
 from app.rubrics.drafts import RUBRIC_PROMPT_VERSION, generate_draft
 from app.rubrics.service import RUBRIC_JOB_TYPE
@@ -16,6 +17,19 @@ from app.rubrics.service import RUBRIC_JOB_TYPE
 CHUNK_SIZE = 1200
 CHUNK_OVERLAP = 150
 GENERATION_DELAYS = (15, 60)
+
+
+def defer_generation(cursor: Cursor, job: Job, problem: ModelError) -> bool:
+    record_error(cursor, job.id, "model", problem.code)
+    tries = cursor.execute("SELECT tries FROM jobs WHERE id = %s", (job.id,)).fetchone()["tries"]
+    if not problem.retryable or tries > len(GENERATION_DELAYS):
+        return False
+    delay = max(GENERATION_DELAYS[max(tries - 1, 0)], problem.retry_after or 0)
+    cursor.execute("""
+        UPDATE jobs SET state = 'queued', lease_until = NULL,
+            run_at = clock_timestamp() + make_interval(secs => %s), result = %s WHERE id = %s
+    """, (delay, Jsonb({"error": problem.code}), job.id))
+    return True
 
 
 def split_material(pages: list[dict]) -> Iterator[tuple[int, dict, str]]:
@@ -107,13 +121,14 @@ def handle_rubric_job(
         """, (ticket_id, import_id)).fetchone()
         if ticket is None:
             return finish_job(cursor, job, "done", {"skipped": "ticket_unavailable"})
+        tries = cursor.execute("SELECT tries FROM jobs WHERE id = %s", (job.id,)).fetchone()["tries"]
         chunks = (find_chunks(cursor, ticket["course_id"], import_id, ticket["question"])
                   if suggest is not None and not ticket["has_rubric"] else [])
 
     draft, problem = None, None
     if suggest is not None and not ticket["has_rubric"]:
         try:
-            draft = generate_draft(ticket["question"], chunks, suggest)
+            draft = generate_draft(ticket["question"], chunks, suggest, clarify=tries > 1)
         except ModelError as error:
             problem = error
 
@@ -131,15 +146,8 @@ def handle_rubric_job(
         if not current:
             return finish_job(cursor, job, "done", {"skipped": "ticket_unavailable"})
         if not cursor.execute("SELECT 1 FROM rubrics WHERE ticket_id = %s LIMIT 1", (ticket_id,)).fetchone():
-            if problem is not None and problem.retryable:
-                tries = cursor.execute("SELECT tries FROM jobs WHERE id = %s", (job.id,)).fetchone()["tries"]
-                if tries <= len(GENERATION_DELAYS):
-                    delay = max(GENERATION_DELAYS[max(tries - 1, 0)], problem.retry_after or 0)
-                    cursor.execute("""
-                        UPDATE jobs SET state = 'queued', lease_until = NULL,
-                            run_at = clock_timestamp() + make_interval(secs => %s), result = %s WHERE id = %s
-                    """, (delay, Jsonb({"error": problem.code}), job.id))
-                    return "queued"
+            if problem is not None and defer_generation(cursor, job, problem):
+                return "queued"
             store_draft(cursor, import_id, ticket_id, current["ordinal"], draft, model)
 
         cursor.execute("""
@@ -156,7 +164,7 @@ def store_draft(
 ) -> None:
     if draft is None:
         answer, points, status = "", [], "unsourced"
-        warning = f"Билет №{ordinal}. Заполните эталон вручную."
+        warning = f"Билет №{ordinal}. Эталон не сгенерирован. Повторите генерацию в разделе «Эталоны»."
     else:
         answer, points, status = draft["answer"], draft["points"], draft["sourceStatus"]
         warning = f"Билет №{ordinal}. Для части пунктов нет подтверждённого источника." if status == "unsourced" else None

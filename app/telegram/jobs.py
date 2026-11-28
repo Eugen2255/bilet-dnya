@@ -6,12 +6,13 @@ from psycopg.types.json import Jsonb
 
 from app.operations import mark_delivered, record_error
 from app.privacy import lock_account
-from app.queue import Job, claim_job
+from app.queue import Job
 from app.telegram.api import BotAPI, TelegramError
 from app.telegram.delivery import ready_delivery
+from app.telegram.membership import parse_membership_change, record_membership
 from app.telegram.onboarding import apply_action, parse_command, prepare_action, reply
 from app.telegram.rate_limit import block_chat, pause_sends, reachable_chat, reserve_send, restore_chat
-from app.telegram.study import handle_study_event, show_today, study_event
+from app.telegram.study import handle_study_event, prompt_receipt_pending, show_today, study_event
 
 
 TELEGRAM_JOB_TYPES = (
@@ -20,16 +21,6 @@ TELEGRAM_JOB_TYPES = (
     "deliver_answer_ack",
 )
 MAX_TRIES = 3
-
-
-def claim_telegram_job(connection: Connection) -> Job | None:
-    with connection.cursor(row_factory=dict_row) as cursor:
-        paused = cursor.execute("""
-            SELECT next_send_at > clock_timestamp() AS paused FROM telegram_send_limits WHERE chat_id = 0
-        """).fetchone()["paused"]
-    # Updates and callback acknowledgements can proceed during a sendMessage cooldown.
-    types = ("telegram_update", "telegram_callback") if paused else TELEGRAM_JOB_TYPES
-    return claim_job(connection, types, 90)
 
 
 def leased_job(cursor: Cursor, job: Job, *, lock: bool = True) -> dict | None:
@@ -75,6 +66,7 @@ def handle_update_job(connection: Connection, job: Job, bot: BotAPI) -> str:
 
     command = parse_command(update["payload"]) if update else None
     event = study_event(update["payload"]) if update and command is None and isinstance(update["payload"], dict) else None
+    membership = parse_membership_change(update["payload"]) if update and command is None and event is None else None
     action, error = None, None
     try:
         if command is not None:
@@ -88,7 +80,7 @@ def handle_update_job(connection: Connection, job: Job, bot: BotAPI) -> str:
         current = leased_job(cursor, job)
         if current is None:
             return "lease_lost"
-        if actor := command or event:
+        if actor := command or event or membership:
             lock_account(cursor, actor.user_id)
         if update is None or cursor.execute("""
             SELECT 1 FROM telegram_updates WHERE update_id = %s AND state = 'received'
@@ -106,7 +98,16 @@ def handle_update_job(connection: Connection, job: Job, bot: BotAPI) -> str:
             if group is not None:
                 show_today(cursor, update_id, command.user_id, command.chat_id, group_id=group)
         elif event is not None and error is None:
+            if prompt_receipt_pending(cursor, event, update["received_at"]):
+                cursor.execute("""
+                    UPDATE jobs SET state = 'queued', lease_until = NULL, tries = tries - 1,
+                        run_at = clock_timestamp() + interval '100 milliseconds'
+                    WHERE id = %s
+                """, (job.id,))
+                return "queued"
             handle_study_event(cursor, update_id, event, update["received_at"])
+        elif membership is not None:
+            record_membership(cursor, membership, update_id)
         if error is not None:
             target = command or event
             reply(cursor, update_id, target.chat_id, "Не удалось обработать запрос. Попробуйте снова позже.")

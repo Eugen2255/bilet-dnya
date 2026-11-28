@@ -23,7 +23,8 @@ from app.miniapp.security import (
 )
 from app.operations import delete_courses
 from app.progress import read_dashboard
-from app.rubrics.service import confirm_import, list_tickets, read_source_chunk, update_rubric
+from app.rubrics.retry import read_rubric_generation, request_rubric_generation
+from app.rubrics.service import add_question, confirm_import, list_tickets, read_source_chunk, update_rubric
 from app.telegram.api import BotAPI, TelegramError
 from app.telegram.onboarding import issue_start_url
 
@@ -60,6 +61,14 @@ class Schedule(Payload):
 
 class Confirm(Payload):
     questions: list[dict] = Field(min_length=1, max_length=60)
+
+
+class SingleQuestion(Payload):
+    question: str = Field(min_length=1, max_length=500)
+
+
+class GenerateRubric(Payload):
+    baseVersion: StrictInt = Field(ge=1)
 
 
 class Rubric(Payload):
@@ -260,6 +269,24 @@ def validate_questions(import_id: UUID, payload: Confirm, db: Database, user: Wr
 def tickets(course_id: UUID, db: Database, user: Reader):
     member = related_member(db, user.user_id, "course", course_id, EDITOR_ROLES)
     return list_tickets(db, course_id, member["id"])
+
+
+@router.post("/courses/{course_id}/tickets", status_code=202)
+def create_question(course_id: UUID, payload: SingleQuestion, db: Database, user: Writer, key: Key = ""):
+    member = related_member(db, user.user_id, "course", course_id, EDITOR_ROLES)
+    return add_question(db, course_id, member["id"], idempotency_key(key), payload.question)
+
+
+@router.post("/tickets/{ticket_id}/rubric/generate", status_code=202)
+def regenerate_rubric(ticket_id: UUID, payload: GenerateRubric, db: Database, user: Writer):
+    member = related_member(db, user.user_id, "ticket", ticket_id, EDITOR_ROLES)
+    return request_rubric_generation(db, ticket_id, member["id"], payload.baseVersion)
+
+
+@router.get("/tickets/{ticket_id}/rubric/generation/{job_id}")
+def rubric_generation(ticket_id: UUID, job_id: UUID, db: Database, user: Reader):
+    related_member(db, user.user_id, "ticket", ticket_id, EDITOR_ROLES)
+    return read_rubric_generation(db, ticket_id, job_id)
 
 
 @router.put("/tickets/{ticket_id}/rubric")

@@ -174,7 +174,7 @@ class RubricIntegrationTests(unittest.TestCase):
             confirm_import(self.db, fresh, EDITOR, "confirm-2", questions)
         self.assertEqual(active.exception.code, "STATE_CONFLICT")
 
-    def test_generation_waits_after_rate_limit_then_leaves_manual_draft(self):
+    def test_generation_waits_after_rate_limit_then_offers_retry(self):
         course = self.course("Без материалов")
         import_id = self.imported(course, "rate-test", material=False)
         confirm_import(self.db, import_id, EDITOR, "rate-confirm", [{"ordinal": 1, "text": "Откуда берётся ключ?"}])
@@ -195,4 +195,4 @@ class RubricIntegrationTests(unittest.TestCase):
         self.assertEqual(item["rubric"], {"answer": "", "sourceStatus": "unsourced", "points": []})
         result = read_import(self.db, import_id, EDITOR)
         self.assertEqual(result["status"], "ready")
-        self.assertIn("вручную", result["warnings"][-1])
+        self.assertIn("Повторите генерацию", result["warnings"][-1])

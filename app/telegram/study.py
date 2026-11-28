@@ -144,6 +144,29 @@ def show_today(
               ]), slot="today")
 
 
+def prompt_receipt_pending(cursor: Cursor, event: StudyEvent, received_at: datetime) -> bool:
+    if event.kind != "answer" or event.message_id is None:
+        return False
+    # Telegram can display a prompt before sendMessage returns its ID to the delivery worker.
+    return cursor.execute("""
+        WITH assignments_for_reply AS (
+            SELECT a.id, a.state, a.dm_message_id FROM assignments AS a
+            JOIN memberships AS m ON m.id = a.member_id JOIN users AS u ON u.id = m.user_id
+            JOIN courses AS c ON c.id = a.course_id
+            WHERE u.telegram_user_id = %s AND u.dm_chat_id = %s AND m.state = 'active'
+                AND a.day = (%s::timestamptz AT TIME ZONE c.timezone)::date
+        )
+        SELECT %s::timestamptz + interval '11 seconds' > clock_timestamp()
+            AND NOT EXISTS (SELECT FROM assignments_for_reply WHERE dm_message_id = %s)
+            AND EXISTS (
+                SELECT FROM assignments_for_reply AS a
+                JOIN jobs AS j ON j.key = 'telegram_prompt:' || a.id::text
+                WHERE a.state = 'open' AND a.dm_message_id IS NULL AND j.state = 'running'
+                    AND j.result = '{"sending": true}'::jsonb AND j.lease_until > clock_timestamp()
+            ) AS pending
+    """, (event.user_id, event.chat_id, received_at, received_at, event.message_id)).fetchone()["pending"]
+
+
 def accept_answer(cursor: Cursor, update_id: int, event: StudyEvent, received_at: datetime) -> None:
     text = normalize("NFC", event.text.strip())
     if event.message_id is None or not 1 <= len(text) <= 1000:

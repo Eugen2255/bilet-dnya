@@ -16,6 +16,7 @@ const roles = { organizer: "Организатор", teacher: "Преподав�
 const week = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 const allowed = ".txt,.pdf,.docx,.jpg,.jpeg,.png";
 const imports = new Map();
+const quickImports = new Map();
 let csrf = "";
 let groups = [];
 let selectedGroup = "";
@@ -129,6 +130,28 @@ function saveStoredImport(courseId, importId) {
     imports.set(courseId, importId);
     try {
         sessionStorage.setItem("bilet-import-" + courseId, importId);
+    }
+    catch { /* WebView can disable storage. */ }
+}
+function readStoredQuickImport(courseId) {
+    if (quickImports.has(courseId))
+        return quickImports.get(courseId) || null;
+    try {
+        const entry = JSON.parse(sessionStorage.getItem("bilet-quick-import-" + courseId) || "null");
+        if (typeof entry?.importId === "string" && typeof entry?.ticketId === "string")
+            return entry;
+    }
+    catch { /* WebView can disable storage. */ }
+    return null;
+}
+function saveStoredQuickImport(courseId, entry) {
+    quickImports.set(courseId, entry);
+    try {
+        const key = "bilet-quick-import-" + courseId;
+        if (entry)
+            sessionStorage.setItem(key, JSON.stringify(entry));
+        else
+            sessionStorage.removeItem(key);
     }
     catch { /* WebView can disable storage. */ }
 }
@@ -293,6 +316,33 @@ function uploadForm(courseId, changed) {
     });
     return form;
 }
+function singleQuestionForm(courseId, changed) {
+    const question = textarea("", 2);
+    question.placeholder = "Почему меняются времена года?";
+    question.required = true;
+    question.maxLength = 500;
+    const form = make("form", "", field("Вопрос билета", question));
+    let key = crypto.randomUUID();
+    question.oninput = () => { key = crypto.randomUUID(); };
+    submit(form, "Сгенерировать ответ и критерии", async () => {
+        const text = question.value.trim();
+        if (!text)
+            throw new Error("Введите вопрос билета.");
+        question.readOnly = true;
+        try {
+            const result = await api("/courses/" + courseId + "/tickets", {
+                method: "POST", key, body: { question: text },
+            });
+            question.value = "";
+            key = crypto.randomUUID();
+            await changed(result.importId, result.ticketId);
+        }
+        finally {
+            question.readOnly = false;
+        }
+    });
+    return form;
+}
 function questionEditor(result, done) {
     const values = result.questions.map(row => row.text);
     const form = make("form");
@@ -318,6 +368,7 @@ function questionEditor(result, done) {
     } };
     form.append(rows, make("div", "row section-note", add));
     update();
+    form.append(make("p", "warning section-note", "Подтверждение списка заменит все билеты в черновике курса."));
     submit(form, "Подтвердить вопросы", async () => {
         await api("/imports/" + result.importId + "/confirm", {
             method: "POST", key, body: { questions: values.map((text, index) => ({ ordinal: index + 1, text })) },
@@ -326,20 +377,42 @@ function questionEditor(result, done) {
     });
     return form;
 }
-function rubricEditor(ticket, refresh) {
+function rubricEditor(ticket, refresh, canGenerate, version) {
     const saved = ticket.rubric;
     const detail = make("details", "", make("summary", "", ticket.question));
+    const conflictMessage = make("p", "");
+    const conflict = make("div", "warning section-note", conflictMessage, action("Отбросить мои правки", () => refresh(true), "text-button"));
+    conflict.hidden = true;
+    const card = {
+        ticket, element: detail, dirty: false,
+        describeConflict: message => {
+            if (message && conflict.hidden)
+                detail.open = true;
+            conflictMessage.textContent = message;
+            conflict.hidden = !message;
+        },
+    };
+    if (!saved) {
+        detail.append(make("p", "muted", "Готовим эталон…"));
+        return card;
+    }
+    const hasAnswer = Boolean(saved.answer.trim());
+    const incomplete = !hasAnswer || saved.points.length < 3;
     let label = "Ожидает утверждения";
     if (ticket.reviewRequired)
         label = "Эталон отозван по жалобам · утвердите новую версию";
     else if (ticket.approvedVersion)
         label = "Утверждена версия " + ticket.approvedVersion;
-    detail.append(make("p", "muted", label + (saved?.sourceStatus === "unsourced" ? " · есть пункты без источника" : "")));
-    const answer = textarea(saved?.answer || "", 4);
+    else if (incomplete)
+        label = "Эталон нужно дополнить";
+    detail.append(make("p", "muted", label +
+        (saved.sourceStatus === "unsourced" && saved.points.length ? " · есть пункты без источника" : "")), conflict);
+    const answer = textarea(saved.answer, 4);
     answer.maxLength = 10000;
-    const form = make("form", "", field("Эталонный ответ", answer));
+    const fields = make("fieldset", "", field("Эталонный ответ", answer));
+    const form = make("form", "", fields);
     const pointRows = make("div", "point-list");
-    const points = (saved?.points || []).map(point => ({ ...point }));
+    const points = saved.points.map(point => ({ ...point }));
     const addPoint = () => {
         const id = ["p1", "p2", "p3", "p4", "p5"].find(value => !points.some(point => point.id === value)) || crypto.randomUUID();
         points.push({ id, text: "", citation: null });
@@ -371,30 +444,88 @@ function rubricEditor(ticket, refresh) {
                 showModal(block.filename, make("p", "muted", location), make("p", "reference", block.body));
             }, "text-button"));
             const remove = button("Убрать пункт", "text-button");
-            remove.onclick = () => { points.splice(index, 1); update(); };
+            remove.onclick = () => { points.splice(index, 1); card.dirty = true; update(); };
             pointRows.append(make("div", "rubric-point", field("Критерий " + (index + 1), text), source, remove));
         });
     };
     const add = button("Добавить пункт");
     add.onclick = () => { if (points.length < 5) {
         addPoint();
+        card.dirty = true;
         update();
     } };
     update();
-    form.append(pointRows, make("div", "row section-note", add));
+    fields.append(pointRows, make("div", "row section-note", add));
     const consent = input("checkbox");
-    form.append(make("label", "check section-note", consent, "Утвердить, даже если у части пунктов нет источника"));
+    fields.append(make("label", "check section-note", consent, "Утвердить, даже если у части пунктов нет источника"));
+    form.oninput = event => { if (event.target !== consent)
+        card.dirty = true; };
     const save = async (approve) => {
-        await api("/tickets/" + ticket.id + "/rubric", { method: "PUT", body: {
-                baseVersion: ticket.version, answer: answer.value, points: points.filter(point => point.text.trim()),
-                approve, acknowledgeUnsourced: consent.checked,
-            } });
-        await refresh();
-        notice(approve ? "Эталон утверждён." : "Черновик сохранён.");
+        if (!conflict.hidden)
+            throw new Error(conflictMessage.textContent || "Скопируйте свои правки.");
+        fields.disabled = true;
+        try {
+            await api("/tickets/" + ticket.id + "/rubric", { method: "PUT", body: {
+                    baseVersion: ticket.version, answer: answer.value, points: points.filter(point => point.text.trim()),
+                    approve, acknowledgeUnsourced: consent.checked,
+                } });
+            card.dirty = false;
+            await refresh();
+            notice(approve ? "Эталон утверждён." : "Черновик сохранён.");
+        }
+        finally {
+            fields.disabled = false;
+        }
     };
-    form.append(make("div", "row", action("Сохранить правки", () => save(false)), action("Утвердить эталон", () => save(true), "primary")));
+    fields.append(make("div", "row", action("Сохранить правки", () => save(false)), action("Утвердить эталон", () => save(true), "primary")));
+    if (canGenerate && !ticket.approvedVersion && incomplete) {
+        const status = make("p", "muted");
+        status.setAttribute("role", "status");
+        const generate = action(hasAnswer ? "Сгенерировать критерии" : "Сгенерировать ответ и критерии", async () => {
+            if (renderToken !== version || fields.disabled)
+                return;
+            if (!conflict.hidden)
+                throw new Error(conflictMessage.textContent || "Скопируйте свои правки.");
+            if (card.dirty)
+                throw new Error("Сохраните правки перед генерацией.");
+            fields.disabled = true;
+            status.textContent = "Готовим эталон…";
+            const path = "/tickets/" + ticket.id + "/rubric";
+            try {
+                const job = await api(path + "/generate", {
+                    method: "POST", body: { baseVersion: ticket.version },
+                });
+                let result = job;
+                while (renderToken === version && (result.status === "queued" || result.status === "running")) {
+                    await new Promise(resolve => setTimeout(resolve, 1700));
+                    if (renderToken !== version)
+                        return;
+                    result = await api(path + "/generation/" + job.jobId);
+                }
+                if (renderToken !== version)
+                    return;
+                if (result.status !== "done") {
+                    if (result.error)
+                        throw new RequestError(result.error);
+                    throw new Error("Не удалось подготовить эталон. Попробуйте ещё раз.");
+                }
+                await refresh();
+                if (renderToken === version)
+                    notice("Эталон готов к проверке.");
+            }
+            catch (error) {
+                if (renderToken === version)
+                    throw error;
+            }
+            finally {
+                fields.disabled = false;
+                status.textContent = "";
+            }
+        }, "primary");
+        detail.append(make("div", "row section-note", generate, status));
+    }
     detail.append(form);
-    return detail;
+    return card;
 }
 function removeCourseAction(course) {
     const remove = button("Удалить курс", "text-button");
@@ -425,51 +556,133 @@ async function setupView(course, group, version) {
     if (group.role === "organizer")
         view.append(scheduleForm(course));
     const ticketBody = make("div", "stack");
-    const reload = async () => {
+    const hint = make("p", "muted", "Добавьте вопрос, чтобы получить черновик эталона.");
+    const cards = new Map();
+    let requested = 0;
+    let applied = 0;
+    const reload = async (ticketId, discardEdits = false) => {
+        const sequence = ++requested;
         const result = await api("/courses/" + course.id + "/tickets");
-        ticketBody.replaceChildren(...(result.items.length ? result.items.map(ticket => rubricEditor(ticket, reload)) :
-            [make("p", "muted", "Эталоны появятся после подтверждения вопросов.")]));
+        if (renderToken !== version)
+            return;
+        if (sequence >= applied) {
+            applied = sequence;
+            const remaining = new Set(result.items.map(ticket => ticket.id));
+            for (const [id, card] of cards) {
+                if (remaining.has(id))
+                    continue;
+                if (card.dirty && !(discardEdits && id === ticketId)) {
+                    card.describeConflict("Билет удалён. Скопируйте правки, прежде чем убрать карточку.");
+                }
+                else {
+                    card.element.remove();
+                    cards.delete(id);
+                }
+            }
+            let following = null;
+            for (const ticket of [...result.items].reverse()) {
+                const previous = cards.get(ticket.id);
+                const prior = previous?.ticket;
+                const unchanged = prior?.version === ticket.version && prior.status === ticket.status &&
+                    prior.approvedVersion === ticket.approvedVersion && prior.reviewRequired === ticket.reviewRequired &&
+                    prior.question === ticket.question;
+                if (previous && !(discardEdits && ticket.id === ticketId) && (unchanged || previous.dirty)) {
+                    previous.describeConflict(unchanged ? "" :
+                        "У билета новая версия. Скопируйте свои правки перед обновлением карточки.");
+                    following = previous.element;
+                    continue;
+                }
+                const next = rubricEditor(ticket, discard => reload(ticket.id, discard), course.status === "draft", version);
+                next.element.open = previous?.element.open || false;
+                if (previous)
+                    previous.element.replaceWith(next.element);
+                else
+                    ticketBody.insertBefore(next.element, following);
+                cards.set(ticket.id, next);
+                following = next.element;
+            }
+            if (cards.size)
+                hint.remove();
+            else
+                ticketBody.append(hint);
+        }
+        const target = ticketId ? cards.get(ticketId) : undefined;
+        if (target)
+            target.element.open = true;
     };
     if (course.status === "draft") {
-        const importBody = make("div", "stack");
-        let current = "";
-        async function follow(importId) {
-            current = importId;
-            saveStoredImport(course.id, importId);
-            while (current === importId && renderToken === version) {
+        const quickBody = make("div", "stack");
+        quickBody.setAttribute("role", "status");
+        const bulkBody = make("div", "stack");
+        let currentBulk = "";
+        let currentQuick = "";
+        async function follow(importId, ticketId) {
+            const body = ticketId ? quickBody : bulkBody;
+            const isShowing = () => (ticketId ? currentQuick : currentBulk) === importId;
+            while ((ticketId || isShowing()) && renderToken === version) {
                 let result;
                 try {
-                    result = await api("/imports/" + importId);
+                    result = await api("/imports/" + encodeURIComponent(importId));
                 }
                 catch (error) {
-                    if (renderToken === version && current === importId)
-                        importBody.replaceChildren(make("p", "warning", errorText(error)));
+                    if (renderToken === version && isShowing())
+                        body.replaceChildren(make("p", "warning", errorText(error)));
                     return;
                 }
-                if (current !== importId || renderToken !== version)
+                if (renderToken !== version || (!ticketId && !isShowing()))
                     return;
                 const warning = result.warnings.map(text => make("p", "warning", text));
                 if (result.status === "review") {
-                    importBody.replaceChildren(make("h3", "", "Проверьте вопросы"), ...warning, questionEditor(result, async () => follow(importId)));
+                    if (!ticketId && isShowing()) {
+                        body.replaceChildren(make("h3", "", "Проверьте вопросы"), ...warning, questionEditor(result, async () => follow(importId)));
+                    }
                     return;
                 }
                 if (result.status === "ready" || result.status === "failed") {
+                    const ready = result.status === "ready";
+                    const readyMessage = ticketId ? "Проверьте черновик эталона." : "Черновики эталонов готовы.";
                     const message = result.error ? errorText(new RequestError(result.error)) :
-                        result.status === "ready" ? "Черновики эталонов готовы." : "Импорт завершился ошибкой.";
-                    importBody.replaceChildren(make("p", result.status === "failed" ? "warning" : "", message), ...warning);
-                    if (result.status === "ready")
-                        await reload();
+                        ready ? readyMessage : "Импорт завершился ошибкой.";
+                    if (isShowing())
+                        body.replaceChildren(make("p", ready ? "" : "warning", message), ...warning);
+                    if (ready)
+                        await reload(ticketId);
+                    if (ticketId && readStoredQuickImport(course.id)?.importId === importId)
+                        saveStoredQuickImport(course.id, null);
                     return;
                 }
-                importBody.replaceChildren(make("p", "muted", result.status === "generating" ? "Готовим эталоны…" : "Извлекаем вопросы…"));
+                if (isShowing()) {
+                    body.replaceChildren(make("p", "muted", ticketId ? "Готовим эталон…" :
+                        result.status === "generating" ? "Готовим эталоны…" : "Извлекаем вопросы…"));
+                }
                 await new Promise(resolve => setTimeout(resolve, 1700));
             }
         }
-        const change = async (id) => { void follow(id).catch(error => notice(errorText(error), true)); };
-        view.append(panel("Материалы", uploadForm(course.id, change), importBody));
+        const launch = (id, ticketId) => {
+            void follow(id, ticketId).catch(error => {
+                if (renderToken === version)
+                    notice(errorText(error), true);
+            });
+        };
+        const changeQuick = async (id, ticketId) => {
+            currentQuick = id;
+            saveStoredQuickImport(course.id, { importId: id, ticketId });
+            launch(id, ticketId);
+        };
+        const changeBulk = async (id) => {
+            currentBulk = id;
+            saveStoredImport(course.id, id);
+            bulk.open = true;
+            launch(id);
+        };
+        const bulk = make("details", "", make("summary", "", "Импорт списка и материалов"), make("div", "stack", uploadForm(course.id, changeBulk), bulkBody));
+        view.append(panel("Добавить вопрос", make("div", "stack", singleQuestionForm(course.id, changeQuick), quickBody, bulk)));
         const previous = readStoredImport(course.id);
         if (previous)
-            await change(previous);
+            await changeBulk(previous);
+        const pending = readStoredQuickImport(course.id);
+        if (pending)
+            await changeQuick(pending.importId, pending.ticketId);
     }
     view.append(panel("Эталоны", ticketBody));
     if (group.role === "organizer") {

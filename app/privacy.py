@@ -75,7 +75,12 @@ def erase_user(cursor: Cursor, user_id: UUID) -> bool:
         WHERE payload #>> '{message,from,id}' = %s OR payload #>> '{callback_query,from,id}' = %s
             OR payload #>> '{my_chat_member,from,id}' = %s
             OR (payload #>> '{my_chat_member,chat,type}' = 'private' AND payload #>> '{my_chat_member,chat,id}' = %s)
-    """, (telegram_id, telegram_id, telegram_id, str(user["dm_chat_id"] or telegram_id)))
+            OR payload #>> '{chat_member,new_chat_member,user,id}' = %s
+    """, (telegram_id, telegram_id, telegram_id, str(user["dm_chat_id"] or telegram_id), telegram_id))
+    cursor.execute("""
+        UPDATE telegram_updates SET payload = payload #- '{chat_member,from}'
+        WHERE payload #>> '{chat_member,from,id}' = %s
+    """, (telegram_id,))
     cursor.execute("""
         WITH owned AS (
             SELECT a.id AS assignment_id, p.id AS attempt_id

@@ -32,6 +32,62 @@ def confirmed_questions(value: object) -> list[dict]:
     return [{"ordinal": ordinal, "text": text} for ordinal, text in sorted(by_ordinal.items())]
 
 
+def add_question(
+    connection: Connection, course_id: UUID, member_id: UUID, key: str, question: str
+) -> dict:
+    question = confirmed_questions([{"ordinal": 1, "text": question}])[0]["text"]
+    fingerprint = sha256(("single-question\0" + question).encode()).hexdigest()
+    replay_query = """
+        SELECT i.id, i.request_hash, t.id AS ticket_id
+        FROM imports AS i LEFT JOIN tickets AS t ON t.import_id = i.id
+        WHERE i.course_id = %s AND i.member_id = %s AND i.idempotency_key = %s
+    """
+
+    with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
+        course = cursor.execute("""
+            SELECT c.group_id, c.state FROM courses AS c JOIN memberships AS m ON m.group_id = c.group_id
+            WHERE c.id = %s AND m.id = %s AND m.state = 'active' AND m.role IN ('organizer', 'teacher')
+            FOR NO KEY UPDATE OF c
+        """, (course_id, member_id)).fetchone()
+        if course is None:
+            raise ImportProblem("NOT_FOUND", "Курс недоступен.")
+        replay = cursor.execute(replay_query, (course_id, member_id, key)).fetchone()
+        if replay is None:
+            if course["state"] != "draft":
+                raise ImportProblem("STATE_CONFLICT", "Добавляйте вопросы до запуска курса.")
+            if cursor.execute("SELECT 1 FROM imports WHERE course_id = %s AND state = 'generating'",
+                              (course_id,)).fetchone():
+                raise ImportProblem("STATE_CONFLICT", "Дождитесь завершения текущей генерации.")
+            existing = cursor.execute("""
+                SELECT count(*) AS total, COALESCE(max(ordinal), 0) AS last
+                FROM tickets WHERE course_id = %s
+            """, (course_id,)).fetchone()
+            if existing["total"] >= MAX_QUESTIONS:
+                raise ImportProblem("STATE_CONFLICT", "В курсе уже 60 билетов.")
+            ordinal = existing["last"] + 1
+            created = cursor.execute("""
+                INSERT INTO imports (course_id, group_id, member_id, idempotency_key, request_hash,
+                                     state, draft_questions, confirmed_by)
+                VALUES (%s, %s, %s, %s, %s, 'generating', %s, %s)
+                ON CONFLICT (course_id, member_id, idempotency_key) DO NOTHING
+                RETURNING id
+            """, (course_id, course["group_id"], member_id, key, fingerprint,
+                  Jsonb([{"ordinal": ordinal, "text": question}]), member_id)).fetchone()
+            if created is not None:
+                import_id = created["id"]
+                ticket_id = cursor.execute("""
+                    INSERT INTO tickets (course_id, import_id, ordinal, question)
+                    VALUES (%s, %s, %s, %s) RETURNING id
+                """, (course_id, import_id, ordinal, question)).fetchone()["id"]
+                enqueue_delivery(cursor, f"{RUBRIC_JOB_TYPE}:{ticket_id}", RUBRIC_JOB_TYPE,
+                                 {"importId": str(import_id), "ticketId": str(ticket_id)})
+                return {"importId": str(import_id), "ticketId": str(ticket_id), "status": "generating"}
+            replay = cursor.execute(replay_query, (course_id, member_id, key)).fetchone()
+        if replay is None or replay["request_hash"] != fingerprint or replay["ticket_id"] is None:
+            raise ImportProblem("STATE_CONFLICT", "Этот ключ уже использован для другого запроса.")
+        return {"importId": str(replay["id"]), "ticketId": str(replay["ticket_id"]), "status": "generating"}
+
+
 def confirm_import(connection: Connection, import_id: UUID, member_id: UUID, idempotency_key: str, questions: list) -> dict:
     if (not idempotency_key or len(idempotency_key) > 128
             or not idempotency_key.isascii() or not idempotency_key.isprintable()):

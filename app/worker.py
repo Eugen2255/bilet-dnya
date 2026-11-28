@@ -23,16 +23,18 @@ from app.operations import purge_expired
 from app.privacy import ledger_path, reapply_deletions, trim_ledger
 from app.queue import Job, claim_job
 from app.rubrics.generation import handle_index_job, handle_rubric_job
+from app.rubrics.retry import REGENERATE_JOB_TYPE, handle_regenerate_job
 from app.rubrics.service import INDEX_JOB_TYPE, RUBRIC_JOB_TYPE
 from app.schedule import SCHEDULE_TYPES, handle_schedule_job, schedule_courses
 from app.telegram.api import BotAPI
-from app.telegram.jobs import claim_telegram_job, handle_reply_job, handle_update_job
+from app.telegram.dispatch import INBOUND_TYPES, TELEGRAM_LANES, claim_telegram_job
+from app.telegram.jobs import handle_reply_job, handle_update_job
 from app.telegram.rate_limit import GLOBAL_INTERVAL
 
 
 logger = logging.getLogger(__name__)
 MODEL_CONCURRENCY = 2
-PREPARATION_TYPES = (IMPORT_JOB_TYPE, INDEX_JOB_TYPE, RUBRIC_JOB_TYPE)
+PREPARATION_TYPES = (IMPORT_JOB_TYPE, INDEX_JOB_TYPE, RUBRIC_JOB_TYPE, REGENERATE_JOB_TYPE)
 
 
 def open_connection(database_url: str):
@@ -45,7 +47,7 @@ def process_grade(database_url: str, job: Job, grader: Grader, slots: BoundedSem
         handler(connection, job.id, job.lease_until, grader)
 
 
-def process_telegram(database_url: str, job: Job, bot: BotAPI, stop: Event) -> None:
+def process_telegram(database_url: str, job: Job, bot: BotAPI, stop: Event, types: tuple[str, ...]) -> None:
     with open_connection(database_url) as connection:
         while True:
             if job.type == "telegram_update":
@@ -54,12 +56,12 @@ def process_telegram(database_url: str, job: Job, bot: BotAPI, stop: Event) -> N
                 handle_reply_job(connection, job, bot, pace=True)
             if stop.is_set():
                 return
-            job = claim_telegram_job(connection)
+            job = claim_telegram_job(connection, types)
             if job is None:
                 # A burst of sends can briefly use up the next shared slot.
-                if stop.wait(GLOBAL_INTERVAL.total_seconds()):
+                if types == INBOUND_TYPES or stop.wait(GLOBAL_INTERVAL.total_seconds()):
                     return
-                job = claim_telegram_job(connection)
+                job = claim_telegram_job(connection, types)
                 if job is None:
                     return
 
@@ -79,13 +81,15 @@ def process_preparation(database_url: str, job: Job, storage: Path, grader: Grad
 
             def complete(messages):
                 with slots:
-                    if job.type == RUBRIC_JOB_TYPE:
+                    if job.type in (RUBRIC_JOB_TYPE, REGENERATE_JOB_TYPE):
                         return grader.primary.complete(messages, temperature=0.2, max_tokens=1000)
                     return grader.primary.complete(messages)
 
             suggest = complete
         if job.type == RUBRIC_JOB_TYPE:
             handle_rubric_job(connection, job, suggest=suggest, model=model)
+        elif job.type == REGENERATE_JOB_TYPE:
+            handle_regenerate_job(connection, job, suggest=suggest, model=model)
         else:
             handle_import_job(connection, job, storage, suggest=suggest, model=model)
 
@@ -102,7 +106,7 @@ def run(
         reviewer = Grader(grader.primary)
     graders = {kind: model for kind, model in (("grade", grader), ("appeal", reviewer)) if model is not None}
     pending = set()
-    telegram_pending = None
+    telegram_pending: dict[tuple[str, ...], Future] = {}
     import_pending = None
     uploads = storage_path()
     cleanup_at = 0.0
@@ -111,7 +115,7 @@ def run(
     slots = BoundedSemaphore(MODEL_CONCURRENCY)
     with (ThreadPoolExecutor(max_workers=MODEL_CONCURRENCY) as pool,
           ThreadPoolExecutor(max_workers=1) as import_pool,
-          ThreadPoolExecutor(max_workers=1) as telegram_pool):
+          ThreadPoolExecutor(max_workers=len(TELEGRAM_LANES)) as telegram_pool):
         while not stop.is_set():
             try:
                 with open_connection(database_url) as connection:
@@ -120,9 +124,10 @@ def run(
                             if future.done():
                                 pending.remove(future)
                                 check_task(future, "Grade")
-                        if telegram_pending is not None and telegram_pending.done():
-                            check_task(telegram_pending, "Telegram")
-                            telegram_pending = None
+                        for lane, future in list(telegram_pending.items()):
+                            if future.done():
+                                del telegram_pending[lane]
+                                check_task(future, "Telegram")
                         if import_pending is not None and import_pending.done():
                             check_task(import_pending, "Preparation")
                             import_pending = None
@@ -165,10 +170,15 @@ def run(
                                 import_pending = import_pool.submit(
                                     process_preparation, database_url, job, uploads, grader, slots,
                                 )
-                        if bot is not None and telegram_pending is None:
-                            job = claim_telegram_job(connection)
-                            if job is not None:
-                                telegram_pending = telegram_pool.submit(process_telegram, database_url, job, bot, stop)
+                        if bot is not None:
+                            for lane in TELEGRAM_LANES:
+                                if lane in telegram_pending:
+                                    continue
+                                job = claim_telegram_job(connection, lane)
+                                if job is not None:
+                                    telegram_pending[lane] = telegram_pool.submit(
+                                        process_telegram, database_url, job, bot, stop, lane,
+                                    )
                         stop.wait(0.05 if telegram_pending or pending else 0.25)
             except (psycopg.OperationalError, psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn) as exc:
                 logger.warning("Database or worker migration unavailable (%s)", type(exc).__name__)

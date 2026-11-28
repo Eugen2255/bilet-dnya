@@ -128,6 +128,48 @@ class MiniAppTests(unittest.TestCase):
         self.jobs.append(job.id)
         return job
 
+    def test_typed_question_appends_and_generates_without_import_review(self):
+        organizer, write = self.login(ADMIN)
+        student, student_write = self.login(STUDENT)
+        course = organizer.post(f"/v1/groups/{self.group}/courses", headers=write, json={"title": "Базы данных"}).json()
+        course_id = course["id"]
+        path = f"/v1/courses/{course_id}/tickets"
+        old = self.db.execute("""
+            INSERT INTO tickets (course_id, ordinal, question) VALUES (%s, 1, 'Старый вопрос')
+            RETURNING id
+        """, (course_id,)).fetchone()["id"]
+        question = {"question": "Что такое внешние ключи?"}
+        headers = {**write, "Idempotency-Key": "new-typed-question"}
+        self.check_error(student.post(path, headers={**student_write, "Idempotency-Key": "student-key"},
+                                      json=question), 403, "FORBIDDEN")
+        accepted = organizer.post(path, headers=headers, json=question)
+        self.assertEqual(accepted.status_code, 202)
+        result = accepted.json()
+        self.assertEqual(organizer.post(path, headers=headers, json=question).json(), result)
+        self.check_error(organizer.post(path, headers=headers, json={"question": "Другой вопрос?"}),
+                         409, "STATE_CONFLICT")
+        self.check_error(organizer.post(path, headers={**write, "Idempotency-Key": "other-request"},
+                                        json={"question": "Другой вопрос?"}), 409, "STATE_CONFLICT")
+        import_path = "/v1/imports/" + result["importId"]
+        self.assertEqual(organizer.get(import_path).json()["status"], "generating")
+
+        def draft(messages):
+            self.assertEqual(json.loads(messages[1]["content"])["question"], question["question"])
+            self.assertEqual(json.loads(messages[1]["content"])["fragments"], [])
+            return json.dumps({"answer": "Ссылка на допустимую запись.", "points": [
+                {"text": text, "citation": None}
+                for text in ("Ссылаются на запись", "Проверяют целостность", "Могут быть составными")
+            ]})
+
+        self.assertEqual(handle_rubric_job(self.db, self.claim("generate_rubric"), suggest=draft, model="qwen-test"),
+                         "done")
+        self.assertEqual(organizer.get(import_path).json()["status"], "ready")
+        items = organizer.get(path).json()["items"]
+        self.assertEqual([item["id"] for item in items], [str(old), result["ticketId"]])
+        self.assertEqual(items[-1]["rubric"]["answer"], "Ссылка на допустимую запись.")
+        self.assertEqual(len(items[-1]["rubric"]["points"]), 3)
+        self.assertEqual(items[-1]["status"], "draft")
+
     def test_miniapp_backend_workflow_and_permissions(self):
         anonymous = self.client()
         self.assertIn("Билет дня", anonymous.get("/app/").text)

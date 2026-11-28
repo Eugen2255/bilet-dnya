@@ -99,4 +99,13 @@ SELECT NOT EXISTS (
     INSERT INTO schema_migrations (version) VALUES ('010_telegram_send_limits');
 \endif
 
+SELECT NOT EXISTS (
+    SELECT FROM schema_migrations WHERE version = '011_telegram_membership'
+) AS apply_011_telegram_membership \gset
+
+\if :apply_011_telegram_membership
+    \ir migrations/011_telegram_membership.sql
+    INSERT INTO schema_migrations (version) VALUES ('011_telegram_membership');
+\endif
+
 COMMIT;
