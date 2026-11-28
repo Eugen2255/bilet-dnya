@@ -159,7 +159,7 @@ def grade_message(cursor: Cursor, attempt_id: UUID, expected_status: str | None)
     row = cursor.execute("""
         SELECT p.status, COALESCE(appeal.result, p.result) AS result, p.body IS NOT NULL AS can_retry,
             u.dm_chat_id, t.ordinal, m.role, p.graded_at, appeal.state AS appeal_state,
-            r.answer, r.points, r.state AS rubric_state, statement_timestamp() AS read_at
+            r.answer, r.points, r.source_status, r.state AS rubric_state, statement_timestamp() AS read_at
         FROM attempts AS p JOIN assignments AS a ON a.id = p.assignment_id
         JOIN memberships AS m ON m.id = a.member_id JOIN users AS u ON u.id = m.user_id
         JOIN tickets AS t ON t.id = a.ticket_id JOIN rubrics AS r ON r.id = a.rubric_id
@@ -221,7 +221,8 @@ def grade_sections(row: dict) -> list[str]:
     if result.get("feedback"):
         lines.append(result["feedback"])
     if row["rubric_state"] == "approved":
-        lines.append(f"Эталон\n{row['answer']}")
+        title = "Эталон · Без источника" if row["source_status"] == "unsourced" else "Эталон"
+        lines.append(f"{title}\n{row['answer']}")
     return lines
 
 

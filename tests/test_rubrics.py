@@ -74,10 +74,10 @@ class RubricIntegrationTests(unittest.TestCase):
             RETURNING id
         """, (GROUP, title)).fetchone()["id"]
 
-    def imported(self, course, key, *, material=True):
-        materials = (Upload("lecture.txt", " ".join(PASSAGES).encode()),) if material else ()
+    def imported(self, course, key, *, materials=(" ".join(PASSAGES),)):
+        uploads = tuple(Upload(f"lecture-{i}.txt", material.encode()) for i, material in enumerate(materials, 1))
         ack = create_import(self.db, course, EDITOR, key, storage=self.storage,
-                            question_text="Что такое первичный ключ?", materials=materials)
+                            question_text="Что такое первичный ключ?", materials=uploads)
         self.assertEqual(handle_import_job(self.db, claim_job(self.db, ("parse_import",), 60), self.storage), "done")
         return UUID(ack["importId"])
 
@@ -175,7 +175,7 @@ class RubricIntegrationTests(unittest.TestCase):
             confirm_import(self.db, fresh, EDITOR, "confirm-2", questions)
         self.assertEqual(active.exception.code, "STATE_CONFLICT")
 
-    def test_single_question_generation_and_retry_use_existing_course_materials(self):
+    def test_rubric_generation_and_retry_reuse_indexed_course_materials(self):
         course = self.course("Курс с материалами")
         other = self.course("Другой курс с теми же материалами")
         question = "Объясните первичный ключ"
@@ -190,12 +190,12 @@ class RubricIntegrationTests(unittest.TestCase):
         added = add_question(self.db, course, EDITOR, "single", question)
         ticket_id = UUID(added["ticketId"])
 
-        def fake_model(messages):
+        def fake_model(messages, expected=(fragment,), citation=fragment):
             fragments = json.loads(messages[-1]["content"])["fragments"]
-            self.assertEqual([row["id"] for row in fragments], [str(fragment)])
+            self.assertEqual([row["id"] for row in fragments], [str(chunk_id) for chunk_id in expected])
             return json.dumps({
                 "answer": "Короткий ответ.", "points": [
-                    {"text": text, "citation": {"chunkId": str(fragment), "quote": text}} for text in PASSAGES
+                    {"text": text, "citation": {"chunkId": str(citation), "quote": text}} for text in PASSAGES
                 ],
             })
 
@@ -210,25 +210,32 @@ class RubricIntegrationTests(unittest.TestCase):
         rubric = list_tickets(self.db, course, EDITOR)["items"][-1]["rubric"]
         self.assertEqual([point["citation"]["chunkId"] for point in rubric["points"]], [str(fragment)] * 3)
 
-        replacement = self.imported(course, "replacement", material=False)
+        replacement = self.imported(course, "replacement", materials=())
         confirm_import(self.db, replacement, EDITOR, "confirm", questions)
         self.assertEqual(handle_index_job(self.db, claim_job(self.db, ("index_import",), 60)), "done")
-
-        def fake_bulk_model(messages):
-            self.assertEqual(json.loads(messages[-1]["content"])["fragments"], [])
-            return json.dumps({
-                "answer": "Короткий ответ.", "points": [{"text": text, "citation": None} for text in PASSAGES],
-            })
-
         bulk_job = claim_job(self.db, ("generate_rubric",), 60)
-        self.assertEqual(handle_rubric_job(self.db, bulk_job, suggest=fake_bulk_model), "done")
+        self.assertEqual(handle_rubric_job(self.db, bulk_job, suggest=fake_model), "done")
         rubric = list_tickets(self.db, course, EDITOR)["items"][0]["rubric"]
-        self.assertEqual(rubric["answer"], "Короткий ответ.")
-        self.assertEqual(rubric["sourceStatus"], "unsourced")
+        self.assertEqual(rubric["sourceStatus"], "sourced")
+        self.assertEqual([point["citation"]["chunkId"] for point in rubric["points"]], [str(fragment)] * 3)
+
+        # Equal relevance lets us check order and deduplication of the reuploaded lecture.
+        new_material = " ".join(PASSAGES).replace(".", "!")
+        replacement = self.imported(course, "with-new-material", materials=(new_material, " ".join(PASSAGES)))
+        confirm_import(self.db, replacement, EDITOR, "confirm", questions)
+        self.assertEqual(handle_index_job(self.db, claim_job(self.db, ("index_import",), 60)), "done")
+        new_fragments = [row["id"] for row in self.db.execute("""
+            SELECT ch.id FROM chunks AS ch JOIN sources AS s ON s.id = ch.source_id WHERE s.import_id = %s
+            ORDER BY s.ordinal
+        """, (replacement,)).fetchall()]
+        bulk_job = claim_job(self.db, ("generate_rubric",), 60)
+        self.assertEqual(handle_rubric_job(
+            self.db, bulk_job, suggest=lambda messages: fake_model(messages, new_fragments, new_fragments[-1])
+        ), "done")
 
     def test_generation_waits_after_rate_limit_then_offers_retry(self):
         course = self.course("Без материалов")
-        import_id = self.imported(course, "rate-test", material=False)
+        import_id = self.imported(course, "rate-test", materials=())
         confirm_import(self.db, import_id, EDITOR, "rate-confirm", [{"ordinal": 1, "text": "Откуда берётся ключ?"}])
         self.assertEqual(handle_index_job(self.db, claim_job(self.db, ("index_import",), 60)), "done")
 

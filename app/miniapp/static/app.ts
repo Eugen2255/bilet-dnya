@@ -29,7 +29,7 @@ type Dashboard = { streak: number; tickets: ProgressTicket[]; group?: {
     active: number; responded: number; weakTickets: { id: string; count: number; mean: number }[];
 } };
 type Attempt = { status: string; score: number | null; covered: string[] | null; missing: string[] | null;
-    errors: string[] | null; feedback: string | null; reference: string | null };
+    errors: string[] | null; feedback: string | null; reference: string | null; sourceStatus: string | null };
 type RequestOptions = { method?: string; body?: object | FormData; key?: string };
 
 declare global {
@@ -215,7 +215,10 @@ async function attemptDetails(id: string): Promise<void> {
         if (points?.length) nodes.push(make("h3", "", title), make("ul", "", ...points.map(text => make("li", "", text))));
     }
     if (result.feedback) nodes.push(make("p", "", result.feedback));
-    if (result.reference) nodes.push(make("h3", "", "Эталон"), make("p", "reference", result.reference));
+    if (result.reference) {
+        const title = result.sourceStatus === "unsourced" ? "Эталон · Без источника" : "Эталон";
+        nodes.push(make("h3", "", title), make("p", "reference", result.reference));
+    }
     showModal("Разбор ответа", ...nodes);
 }
 

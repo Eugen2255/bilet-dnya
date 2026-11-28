@@ -182,8 +182,10 @@ async function attemptDetails(id) {
     }
     if (result.feedback)
         nodes.push(make("p", "", result.feedback));
-    if (result.reference)
-        nodes.push(make("h3", "", "Эталон"), make("p", "reference", result.reference));
+    if (result.reference) {
+        const title = result.sourceStatus === "unsourced" ? "Эталон · Без источника" : "Эталон";
+        nodes.push(make("h3", "", title), make("p", "reference", result.reference));
+    }
     showModal("Разбор ответа", ...nodes);
 }
 function progressView(dashboard, role) {

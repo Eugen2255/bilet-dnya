@@ -14,7 +14,7 @@ from psycopg.types.json import Jsonb
 
 from app.imports.documents import MAX_CHARS, MAX_FILE_BYTES, MAX_IMPORT_SECONDS, detect_format, read_pages
 from app.imports.errors import ImportProblem
-from app.imports.questions import QUESTION_PROMPT_VERSION, draft_questions
+from app.imports.questions import QUESTION_PROMPT_VERSION, draft_document_questions
 from app.queue import Job, enqueue_delivery
 
 
@@ -158,8 +158,8 @@ def handle_import_job(connection: Connection, job: Job, storage: Path, *, sugges
     records, questions, warnings, model_used, error = [], [], [], False, None
     try:
         records = extract_all(storage, import_id, row["upload_refs"])
-        question_text = "\n".join(page["text"] for page in records[0]["pages"])
-        questions, warnings, model_used = draft_questions(question_text, records[0]["filename"], suggest)
+        document = records[0]
+        questions, warnings, model_used = draft_document_questions(document["pages"], document["filename"], suggest)
     except ImportProblem as problem:
         error = problem.detail()
 

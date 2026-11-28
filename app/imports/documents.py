@@ -7,6 +7,7 @@ from contextlib import closing
 from io import BytesIO
 from pathlib import PurePosixPath
 from unicodedata import normalize
+from xml.etree.ElementTree import Element
 from zipfile import BadZipFile, ZipFile
 
 import pypdfium2 as pdfium
@@ -23,7 +24,8 @@ MAX_CHARS = 200_000
 MAX_DOCX_UNPACKED = 25 * 1024 * 1024
 MAX_PIXELS = 20_000_000
 MAX_IMPORT_SECONDS = 180
-W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+W = "{" + WORD_NS + "}"
 EXTENSIONS = {".txt": "txt", ".pdf": "pdf", ".docx": "docx", ".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png"}
 
 
@@ -90,29 +92,110 @@ def check_page_count(count: int, filename: str) -> None:
         raise ImportProblem("TOO_MANY_PAGES", "В файле может быть не больше 30 страниц.", filename=filename)
 
 
+def docx_value(node: Element, path: str) -> str | None:
+    child = node.find(path, {"w": WORD_NS})
+    return child.get(W + "val") if child is not None else None
+
+
+def docx_indent(node: Element) -> int | None:
+    indent = node.find(f"{W}ind")
+    if indent is not None:
+        value = indent.get(W + "start", indent.get(W + "left", ""))
+        if re.fullmatch(r"-?[0-9]{1,9}", value):
+            return int(value)
+    return None
+
+
+def docx_list_properties(root: Element, numbering: Element, styles: Element) -> dict[Element, dict]:
+    definitions = {
+        abstract.get(W + "abstractNumId"): {level.get(W + "ilvl"): level for level in abstract.findall(W + "lvl")}
+        for abstract in numbering.findall(W + "abstractNum")
+    }
+    instances = {node.get(W + "numId"): node for node in numbering.findall(W + "num")}
+    paragraph_styles = {key: style for style in styles.findall(W + "style") if (key := style.get(W + "styleId"))}
+    resolved_styles: dict[str, tuple[str | None, str | None, int | None]] = {}
+
+    def style_properties(style_id: str | None) -> tuple[str | None, str | None, int | None]:
+        chain = {}
+        while style_id in paragraph_styles and style_id not in resolved_styles and style_id not in chain:
+            style = paragraph_styles[style_id]
+            chain[style_id] = style.find(W + "pPr")
+            style_id = docx_value(style, "w:basedOn")
+        num_id, numbered_style, indent = resolved_styles.get(style_id, (None, None, None))
+        for child_id, properties in reversed(chain.items()):
+            if properties is not None:
+                if inherited := docx_value(properties, "w:numPr/w:numId"):
+                    num_id, numbered_style = inherited, child_id
+                if (own_indent := docx_indent(properties)) is not None:
+                    indent = own_indent
+            resolved_styles[child_id] = num_id, numbered_style, indent
+        return num_id, numbered_style, indent
+
+    members = {}
+    for paragraph in root.iter(W + "p"):
+        props = paragraph.find(W + "pPr")
+        if props is None:
+            continue
+        style_id = docx_value(props, "w:pStyle")
+        inherited_id, numbered_style, style_indent = style_properties(style_id)
+        num_id = docx_value(props, "w:numPr/w:numId") or inherited_id
+        if not num_id or num_id == "0":
+            continue
+        instance = instances.get(num_id)
+        levels = definitions.get(docx_value(instance, "w:abstractNumId"), {}) if instance is not None else {}
+        depth = docx_value(props, "w:numPr/w:ilvl")
+        if depth is None and (style_id or numbered_style):
+            depth = next((key for key, level in levels.items()
+                          if docx_value(level, "w:pStyle") in {style_id, numbered_style} - {None}), None)
+        depth = depth or "0"
+        if depth not in "012345678" or len(depth) != 1:
+            continue
+        level = levels.get(depth)
+        if instance is not None:
+            override = instance.find(f"{W}lvlOverride[@{W}ilvl='{depth}']/{W}lvl")
+            if override is not None:
+                level = override
+        if level is not None and docx_value(level, "w:numFmt") == "none":
+            continue
+        indent = docx_indent(props)
+        level_props = level.find(W + "pPr") if level is not None else None
+        if indent is None:
+            indent = docx_indent(level_props) if level_props is not None else None
+        if indent is None:
+            indent = style_indent
+        members[paragraph] = {"depth": int(depth), "indent": indent}
+    return members
+
+
 def read_docx(filename: str, data: bytes) -> list[dict]:
     try:
         with ZipFile(BytesIO(data)) as archive:
             entries = archive.infolist()
             if len(entries) > 2048 or sum(file.file_size for file in entries) > MAX_DOCX_UNPACKED:
                 raise ImportProblem("DOCX_UNPACK_LIMIT", "Документ слишком велик после распаковки.", filename=filename)
-            if "[Content_Types].xml" not in archive.namelist() or "word/document.xml" not in archive.namelist():
+            members = set(archive.namelist())
+            if "[Content_Types].xml" not in members or "word/document.xml" not in members:
                 raise ImportProblem("UNSUPPORTED_FILE", "Архив не является документом DOCX.", filename=filename)
             root = xml.fromstring(archive.read("word/document.xml"))
             if root.tag != W + "document":
                 raise ImportProblem("UNSUPPORTED_FILE", "Содержимое не является документом DOCX.", filename=filename)
             declared = 0
-            if "docProps/app.xml" in archive.namelist():
+            if "docProps/app.xml" in members:
                 props = xml.fromstring(archive.read("docProps/app.xml"))
                 count = next((child.text for child in props if child.tag.endswith("}Pages")), "")
                 if count and count.isascii() and count.isdecimal() and len(count) < 12:
                     declared = int(count)
+            numbering = (xml.fromstring(archive.read("word/numbering.xml"))
+                         if "word/numbering.xml" in members else Element("numbering"))
+            styles = (xml.fromstring(archive.read("word/styles.xml"))
+                      if "word/styles.xml" in members else Element("styles"))
     except (BadZipFile, OSError, KeyError, RuntimeError, xml.ParseError, DefusedXmlException):
         raise ImportProblem("UNREADABLE_FILE", "Не удалось прочитать DOCX.", filename=filename) from None
 
     explicit = sum(node.get(W + "type") == "page" for node in root.iter(W + "br"))
     rendered = sum(1 for _ in root.iter(W + "lastRenderedPageBreak"))
     check_page_count(max(declared, explicit + 1, rendered + 1), filename)
+    native_lists = docx_list_properties(root, numbering, styles)
     records = []
     for i, paragraph in enumerate(root.iter(W + "p"), 1):
         pieces = []
@@ -123,7 +206,10 @@ def read_docx(filename: str, data: bytes) -> list[dict]:
                 pieces.append("\n" if part.tag != W + "tab" else " ")
         text = clean_text("".join(pieces))
         if text:
-            records.append({"locator": {"paragraph": i}, "text": text})
+            record = {"locator": {"paragraph": i}, "text": text}
+            if paragraph in native_lists:
+                record["list"] = native_lists[paragraph]
+            records.append(record)
     return records
 
 

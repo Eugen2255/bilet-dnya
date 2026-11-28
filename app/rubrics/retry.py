@@ -148,7 +148,7 @@ def handle_regenerate_job(
         if suggest is None:
             return finish_job(cursor, job, "failed", {"error": "MODEL_NOT_CONFIGURED"})
         import_id = ticket["import_id"]
-        chunks = find_chunks(cursor, ticket["course_id"], import_id, ticket["question"]) if import_id else []
+        chunks = find_chunks(cursor, ticket["course_id"], import_id, ticket["question"])
 
     draft, problem = None, None
     try:

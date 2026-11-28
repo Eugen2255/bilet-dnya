@@ -45,24 +45,26 @@ def split_material(pages: list[dict]) -> Iterator[tuple[int, dict, str]]:
                 break
 
 
-def find_chunks(cursor: Cursor, course_id: UUID, import_id: UUID, question: str) -> list[dict]:
-    # Adding a single question confirms its import without a bulk confirmation key.
+def find_chunks(cursor: Cursor, course_id: UUID, import_id: UUID | None, question: str) -> list[dict]:
     return cursor.execute("""
         WITH queries AS (
             SELECT exact, replace(exact::text, ' & ', ' | ')::tsquery AS broad
-            FROM (SELECT plainto_tsquery('russian', %s) AS exact) AS terms
+            FROM (SELECT plainto_tsquery('russian', %(question)s) AS exact) AS terms
+        ), unique_chunks AS (
+            SELECT DISTINCT ON (ch.body)
+                ch.id, ch.body, ch.search_terms, s.ordinal AS source_ordinal, ch.ordinal,
+                s.import_id IS NOT DISTINCT FROM %(import_id)s AS current_import
+            FROM chunks AS ch JOIN sources AS s ON s.id = ch.source_id
+            CROSS JOIN queries AS q
+            WHERE ch.course_id = %(course_id)s AND s.kind = 'material'
+                AND numnode(q.broad) > 0 AND ch.search_terms @@ q.broad
+            ORDER BY ch.body, current_import DESC, s.ordinal, ch.ordinal, ch.id
         )
-        SELECT ch.id, ch.body FROM imports AS i
-        JOIN chunks AS ch ON ch.course_id = i.course_id
-        JOIN sources AS s ON s.id = ch.source_id
-        CROSS JOIN queries AS q
-        WHERE i.course_id = %s AND i.id = %s AND s.kind = 'material'
-            AND (s.import_id = i.id OR (i.confirmed_by IS NOT NULL AND i.confirm_key IS NULL))
-            AND numnode(q.broad) > 0 AND ch.search_terms @@ q.broad
+        SELECT ch.id, ch.body FROM unique_chunks AS ch CROSS JOIN queries AS q
         ORDER BY (ch.search_terms @@ q.exact) DESC, ts_rank_cd(ch.search_terms, q.broad, 32) DESC,
-            s.ordinal, ch.ordinal, ch.id
+            ch.current_import DESC, ch.source_ordinal, ch.ordinal, ch.id
         LIMIT 5
-    """, (question, course_id, import_id)).fetchall()
+    """, {"question": question, "course_id": course_id, "import_id": import_id}).fetchall()
 
 
 def handle_index_job(connection: Connection, job: Job) -> str:

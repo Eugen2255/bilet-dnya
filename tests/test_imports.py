@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from app.imports.documents import MAX_FILE_BYTES, read_pages
 from app.imports.errors import ImportProblem
-from app.imports.questions import draft_questions
+from app.imports.questions import draft_document_questions, draft_questions
 from app.imports.service import IMPORT_JOB_TYPE, Upload, create_import, expire_uploads, handle_import_job, read_import
 from app.queue import claim_job
 from test_worker import COURSE
@@ -47,15 +47,72 @@ def pdf_text(pages: int = 1) -> bytes:
     return bytes(data)
 
 
-def docx_text() -> bytes:
+def docx_text(
+    body="<w:p><w:r><w:t>Что такое ключ?</w:t></w:r></w:p>", *, numbering="", styles=""
+) -> bytes:
+    types = {
+        "document": "document.main+xml",
+        "numbering": "numbering+xml",
+        "styles": "styles+xml",
+    }
+    parts = {"document": f"<w:body>{body}</w:body>", "numbering": numbering, "styles": styles}
+    rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    pkg = "http://schemas.openxmlformats.org/package/2006"
+    word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
     stream = BytesIO()
     with ZipFile(stream, "w") as archive:
-        archive.writestr("[Content_Types].xml", "<Types/>")
-        archive.writestr("word/document.xml", """<w:document
-            xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-            <w:body><w:p><w:r><w:t>Что такое ключ?</w:t></w:r></w:p></w:body>
-            </w:document>""")
+        overrides = [
+            f'<Override PartName="/word/{name}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.{types[name]}"/>'
+            for name, content in parts.items() if content
+        ]
+        archive.writestr("[Content_Types].xml", f'<Types xmlns="{pkg}/content-types">'
+                         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                         + "".join(overrides) + '</Types>')
+        archive.writestr("_rels/.rels", f'<Relationships xmlns="{pkg}/relationships">'
+                         f'<Relationship Id="rId1" Type="{rels}/officeDocument" Target="word/document.xml"/>'
+                         '</Relationships>')
+        relationships = [
+            f'<Relationship Id="rId{i}" Type="{rels}/{name}" Target="{name}.xml"/>'
+            for i, name in enumerate(("numbering", "styles"), 1) if parts[name]
+        ]
+        if relationships:
+            archive.writestr("word/_rels/document.xml.rels", f'<Relationships xmlns="{pkg}/relationships">'
+                             + "".join(relationships) + '</Relationships>')
+        for name, content in parts.items():
+            if content:
+                archive.writestr(f"word/{name}.xml", f'<w:{name} xmlns:w="{word}">{content}</w:{name}>')
     return stream.getvalue()
+
+
+def styled_word_questions() -> bytes:
+    def paragraph(style, text):
+        return f'<w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>'
+
+    body = "".join(paragraph("ListNumber", f"Вопрос {i}?") + "".join(
+        paragraph("DerivedBullet", f"Подпункт {j} к вопросу {i}") for j in range(1, 4)
+    ) for i in range(1, 17))
+    styles = """
+        <w:style w:type="paragraph" w:styleId="ListNumber">
+            <w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr>
+        </w:style>
+        <w:style w:type="paragraph" w:styleId="ListBullet2">
+            <w:pPr><w:numPr><w:numId w:val="2"/></w:numPr></w:pPr>
+        </w:style>
+        <w:style w:type="paragraph" w:styleId="DerivedBullet"><w:basedOn w:val="ListBullet2"/></w:style>
+    """
+    numbers = """
+        <w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">
+            <w:start w:val="1"/><w:numFmt w:val="decimal"/><w:pStyle w:val="ListNumber"/>
+            <w:lvlText w:val="%1."/><w:pPr><w:ind w:left="360" w:hanging="360"/></w:pPr>
+        </w:lvl></w:abstractNum>
+        <w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0">
+            <w:start w:val="1"/><w:numFmt w:val="bullet"/><w:pStyle w:val="ListBullet2"/>
+            <w:lvlText w:val="•"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>
+        </w:lvl></w:abstractNum>
+        <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+        <w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>
+    """
+    return docx_text(body, numbering=numbers, styles=styles)
 
 
 def scan() -> Image.Image:
@@ -141,9 +198,82 @@ class ImportFormatTests(unittest.TestCase):
         ])
         self.assertFalse(used)
 
+    def test_word_numbered_questions_keep_styled_list_subpoints(self):
+        filename = "questions.docx"
+        pages = self.extract(filename, styled_word_questions())
+        self.assertEqual(pages[1]["text"], "Подпункт 1 к вопросу 1")
+        self.assertEqual(pages[1]["locator"], {"paragraph": 2})
+        questions, warnings, used = draft_document_questions(pages, filename)
+        self.assertEqual(questions, [
+            {"ordinal": i, "text": f"Вопрос {i}? " + " ".join(
+                f"• Подпункт {j} к вопросу {i}" for j in range(1, 4)
+            )}
+            for i in range(1, 17)
+        ])
+        self.assertFalse(warnings)
+        self.assertFalse(used)
+
+    def test_word_multilevel_list_splits_top_level_bullets(self):
+        def paragraph(level, text):
+            return (f'<w:p><w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="1"/></w:numPr>'
+                    f'</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>')
+
+        body = paragraph(0, "Первый вопрос?") + paragraph(1, "Подпункт") + paragraph(0, "Второй вопрос?")
+        numbers = """
+            <w:abstractNum w:abstractNumId="0">
+                <w:multiLevelType w:val="multilevel"/>
+                <w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/></w:lvl>
+                <w:lvl w:ilvl="1"><w:numFmt w:val="decimal"/><w:lvlText w:val="%2)"/></w:lvl>
+            </w:abstractNum>
+            <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+        """
+        filename = "questions.docx"
+        pages = self.extract(filename, docx_text(body, numbering=numbers))
+        questions, _, _ = draft_document_questions(pages, filename)
+        self.assertEqual(questions, [
+            {"ordinal": 1, "text": "Первый вопрос? • Подпункт"},
+            {"ordinal": 2, "text": "Второй вопрос?"},
+        ])
+
+    def test_word_literal_question_numbers_keep_native_bullet_subpoints(self):
+        body = """
+            <w:p><w:r><w:t>1. Первый вопрос?</w:t></w:r></w:p>
+            <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+                <w:r><w:t>Подпункт</w:t></w:r>
+            </w:p>
+            <w:p><w:r><w:t>2. Второй вопрос?</w:t></w:r></w:p>
+        """
+        numbers = """
+            <w:abstractNum w:abstractNumId="0">
+                <w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/></w:lvl>
+            </w:abstractNum>
+            <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+        """
+        filename = "questions.docx"
+        pages = self.extract(filename, docx_text(body, numbering=numbers))
+        questions, _, _ = draft_document_questions(pages, filename)
+        self.assertEqual(questions, [
+            {"ordinal": 1, "text": "Первый вопрос? Подпункт"},
+            {"ordinal": 2, "text": "Второй вопрос?"},
+        ])
+
 
 @unittest.skipUnless(os.getenv("BILET_TEST_DATABASE_URL"), "Requires a seeded test PostgreSQL")
 class ImportJobTests(unittest.TestCase):
+    def test_word_list_import_reaches_review_with_16_questions(self):
+        with psycopg.connect(os.environ["BILET_TEST_DATABASE_URL"], autocommit=True) as db, TemporaryDirectory() as temp:
+            storage = Path(temp) / "uploads"
+            with db.transaction(force_rollback=True):
+                imported = create_import(db, COURSE, EDITOR, "word-list", storage=storage,
+                                         question_file=Upload("questions.docx", styled_word_questions()))
+                job = claim_job(db, (IMPORT_JOB_TYPE,), 60)
+                self.assertEqual(handle_import_job(db, job, storage), "done")
+                view = read_import(db, UUID(imported["importId"]), EDITOR)
+                self.assertEqual(view["status"], "review")
+                self.assertEqual(len(view["questions"]), 16)
+                self.assertEqual(view["questions"][0]["text"],
+                                 "Вопрос 1? • Подпункт 1 к вопросу 1 • Подпункт 2 к вопросу 1 • Подпункт 3 к вопросу 1")
+
     def test_import_replay_review_role_checks_and_expiry(self):
         with psycopg.connect(os.environ["BILET_TEST_DATABASE_URL"], autocommit=True) as db, TemporaryDirectory() as temp:
             storage = Path(temp) / "uploads"

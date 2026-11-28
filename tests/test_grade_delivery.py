@@ -18,7 +18,7 @@ class GradeDeliveryTests(unittest.TestCase):
                 "score": 2, "coveredIds": ["p1", "p2"], "missingIds": ["p3", "p4", "p5"],
                 "errors": ["Фактическая ошибка"], "feedback": "Комментарий модели.",
             },
-            "rubric_state": "approved", "answer": "Текст эталона.",
+            "rubric_state": "approved", "source_status": "sourced", "answer": "Текст эталона.",
             "points": [{"id": f"p{i}", "text": f"Критерий {i} " + "📘" * 450} for i in range(1, 6)],
         }
 
@@ -40,13 +40,15 @@ class GradeDeliveryTests(unittest.TestCase):
         self.assertEqual(parse_qs(url.query), {"theme": ["light"], "attempt": [str(self.attempt_id)]})
         self.assertEqual(appeal["callback_data"], f"appeal:{self.attempt_id}")
         self.assertEqual(report["callback_data"], f"report:{self.attempt_id}")
+        self.assertNotIn("Без источника", result["text"])
 
     def test_long_grade_with_no_mini_app_retains_reference_preview(self):
         self.row["answer"] *= 400
+        self.row["source_status"] = "unsourced"
         result = self.grade("")
         self.assertLessEqual(len(result["text"].encode("utf-16-le")) // 2, GRADE_TEXT_LIMIT)
         self.assertIn("Комментарий модели.", result["text"])
-        self.assertIn("Эталон\nТекст эталона.", result["text"])
+        self.assertIn("Эталон · Без источника\nТекст эталона.", result["text"])
         self.assertIn("Разбор сокращён", result["text"])
         self.assertFalse(any("web_app" in row[0] for row in result["reply_markup"]["inline_keyboard"]))
 

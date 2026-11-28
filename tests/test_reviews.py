@@ -180,7 +180,9 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(handle_reply_job(self.db, self.claim("deliver_grade"), self.bot), "done")
         self.assertIn("Апелляция рассмотрена", self.bot.messages[-1]["text"])
         self.assertIn("Оценка 5/5", self.bot.messages[-1]["text"])
-        self.assertEqual(self.miniapp_attempt(chat, attempt).json()["score"], 5)
+        self.assertIn("Эталон · Без источника", self.bot.messages[-1]["text"])
+        detail = self.miniapp_attempt(chat, attempt).json()
+        self.assertEqual((detail["score"], detail["reference"], detail["sourceStatus"]), (5, REFERENCE, "unsourced"))
         self.assertEqual(self.miniapp_attempt(STUDENTS[1], attempt).status_code, 404)
         with self.db.cursor() as cursor:
             self.assertEqual(snapshot(cursor, self.course, self.day, cutoff), before)
@@ -247,6 +249,7 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn(REFERENCE, self.grade_payload(reporter_attempts[0])["text"])
         detail = self.miniapp_attempt(STUDENTS[0], reporter_attempts[0]).json()
         self.assertEqual((detail["score"], detail["reference"], detail["covered"], detail["missing"]), (5, None, None, None))
+        self.assertIsNone(detail["sourceStatus"])
         editor = list_tickets(self.db, self.course_id, self.members[ADMIN])["items"][0]
         self.assertTrue(editor["reviewRequired"])
         self.assertIsNone(editor["approvedVersion"])

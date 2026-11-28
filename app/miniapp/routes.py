@@ -316,7 +316,8 @@ def dashboard(course_id: UUID, db: Database, user: Reader):
 @router.get("/attempts/{attempt_id}")
 def attempt(attempt_id: UUID, db: Database, user: Reader):
     row = db.execute("""
-        SELECT p.status, COALESCE(review.result, p.result) AS result, r.answer, r.points, r.state AS rubric_state
+        SELECT p.status, COALESCE(review.result, p.result) AS result,
+            r.answer, r.points, r.source_status, r.state AS rubric_state
         FROM attempts AS p JOIN assignments AS a ON a.id = p.assignment_id
         JOIN memberships AS m ON m.id = a.member_id JOIN rubrics AS r ON r.id = a.rubric_id
         LEFT JOIN appeals AS review ON review.attempt_id = p.id
@@ -327,12 +328,14 @@ def attempt(attempt_id: UUID, db: Database, user: Reader):
     result = row["result"] or {}
     if row["rubric_state"] == "revoked":
         return {"status": row["status"], "score": result.get("score"), "covered": None, "missing": None,
-                "errors": None, "feedback": "Эталон проверяет преподаватель.", "reference": None}
+                "errors": None, "feedback": "Эталон проверяет преподаватель.", "reference": None, "sourceStatus": None}
     points = {p["id"]: p["text"] for p in row["points"]}
+    show_reference = bool(result) and row["rubric_state"] == "approved"
     return {
         "status": row["status"], "score": result.get("score"),
         "covered": [points[key] for key in result.get("coveredIds", []) if key in points] if result else None,
         "missing": [points[key] for key in result.get("missingIds", []) if key in points] if result else None,
         "errors": result.get("errors") if result else None, "feedback": result.get("feedback"),
-        "reference": row["answer"] if result and row["rubric_state"] == "approved" else None,
+        "reference": row["answer"] if show_reference else None,
+        "sourceStatus": row["source_status"] if show_reference else None,
     }

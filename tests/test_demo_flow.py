@@ -265,7 +265,8 @@ class DemoFlowTests(unittest.TestCase):
         student, _ = self.login(STUDENTS[0])
         card = student.get(path + "/dashboard").json()["tickets"][0]
         self.assertEqual((card["passes"], card["lastScore"]), (1, 2))
-        self.assertEqual(student.get(f"/v1/attempts/{attempts[0][0]}").json()["score"], 2)
+        detail = student.get(f"/v1/attempts/{attempts[0][0]}").json()
+        self.assertEqual((detail["score"], detail["sourceStatus"]), (2, "sourced"))
         self.assertEqual(student.get(f"/v1/attempts/{attempts[1][0]}").status_code, 404)
         self.assertEqual(admin.get(path + "/dashboard").json()["group"]["responded"], 3)
 
