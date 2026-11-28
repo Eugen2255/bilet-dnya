@@ -13,7 +13,7 @@ class GradeDeliveryTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         self.row = {
             "status": "graded", "dm_chat_id": 123, "ordinal": 2, "role": "student",
-            "can_retry": True, "graded_at": now, "read_at": now, "appeal_state": None,
+            "can_retry": True, "graded_at": now, "read_at": now, "appeal_state": None, "practice_course_id": None,
             "result": {
                 "score": 2, "coveredIds": ["p1", "p2"], "missingIds": ["p3", "p4", "p5"],
                 "errors": ["Фактическая ошибка"], "feedback": "Комментарий модели.",

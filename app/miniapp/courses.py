@@ -7,8 +7,8 @@ from psycopg import Connection
 from psycopg.types.json import Jsonb
 
 from app.miniapp.errors import ApiError
-from app.practice import DAILY_LIMIT, study_day_count
-from app.schedule import close_expired_course, local_time_utc
+from app.practice import DAILY_LIMIT, next_study_day, study_day_count
+from app.schedule import close_expired_course, day_window, local_time_utc
 
 
 EDITOR_ROLES = ("organizer", "teacher")
@@ -139,6 +139,17 @@ def remaining_days(course: dict) -> int:
     return days
 
 
+def first_publication(course: dict, start: datetime) -> datetime | None:
+    zone = ZoneInfo(course["timezone"])
+    from_day = start.astimezone(zone).date()
+    while day := next_study_day(from_day, course["exam_date"], course["weekdays"]):
+        window = day_window(course, day, zone)
+        if window is not None and window.morning >= start:
+            return window.morning
+        from_day = day + timedelta(days=1)
+    return None
+
+
 def idempotency_key(key: str) -> str:
     if not key or len(key) > 128 or not key.isascii() or not key.isprintable():
         raise ApiError("INVALID_INPUT", "Нужен Idempotency-Key длиной до 128 символов.")
@@ -184,8 +195,15 @@ def activate(db: Connection, user_id: UUID, course_id: UUID, key: str, acknowled
             if capacity < total and not acknowledge:
                 raise ApiError("LOAD_ACK_REQUIRED", "До экзамена может не хватить учебных дат.", 409,
                                dailyTarget=target, projectedMissing=total-capacity)
-            db.execute("UPDATE courses SET state = 'active' WHERE id = %s", (course_id,))
-            result = {"status": "active", "dailyTarget": target}
+            start = db.execute("""
+                UPDATE courses SET state = 'active' WHERE id = %s RETURNING schedule_from
+            """, (course_id,)).fetchone()["schedule_from"]
+            publication = first_publication(course, start)
+            result = {
+                "status": "active", "dailyTarget": target, "approvedRubrics": counts["approved"],
+                "firstPublicationAt": publication.isoformat() if publication else None,
+                "timezone": course["timezone"],
+            }
             db.execute("""
                 INSERT INTO course_activation_requests (course_id, user_id, key, acknowledge_load, result)
                 VALUES (%s, %s, %s, %s, %s)

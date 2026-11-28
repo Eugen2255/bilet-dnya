@@ -256,9 +256,26 @@ function scheduleForm(course) {
     if (course.status === "draft") {
         const activationKey = crypto.randomUUID();
         const acknowledgedActivationKey = crypto.randomUUID();
-        const activate = (acknowledgeLoad) => api("/courses/" + course.id + "/activate", {
-            method: "POST", body: { acknowledgeLoad }, key: acknowledgeLoad ? acknowledgedActivationKey : activationKey,
-        });
+        const activate = async (acknowledgeLoad) => {
+            const result = await api("/courses/" + course.id + "/activate", {
+                method: "POST", body: { acknowledgeLoad }, key: acknowledgeLoad ? acknowledgedActivationKey : activationKey,
+            });
+            await sync();
+            const summary = ["Тренировка запущена."];
+            if (result.approvedRubrics !== undefined)
+                summary.push(`Утверждено эталонов — ${result.approvedRubrics}.`);
+            if (result.firstPublicationAt && result.timezone) {
+                const publication = new Intl.DateTimeFormat("ru-RU", {
+                    dateStyle: "long", timeStyle: "short", timeZone: result.timezone,
+                }).format(new Date(result.firstPublicationAt));
+                summary.push(`Первая публикация — ${publication} (${result.timezone}).`);
+            }
+            else if (result.firstPublicationAt === null) {
+                summary.push("Первая публикация пока не запланирована.");
+            }
+            notice(summary.join(" "));
+            banner.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        };
         control.append(action("Начать тренировку", async () => {
             try {
                 await activate(false);
@@ -271,11 +288,8 @@ function scheduleForm(course) {
                 if (!control.querySelector(".ack"))
                     control.append(action("Запустить с этим расписанием", async () => {
                         await activate(true);
-                        await sync();
                     }, "primary ack"));
-                return;
             }
-            await sync();
         }, "primary"));
     }
     else if (course.status !== "closed") {
@@ -810,11 +824,18 @@ async function mainPage() {
     const result = await api("/auth/telegram", { method: "POST", body: { initData: telegram.initData } });
     csrf = result.csrfToken;
     await loadGroups();
+    const params = new URLSearchParams(window.location.search);
+    const requestedCourse = params.get("course");
+    const requestedGroup = groups.find(group => group.courses.some(course => course.id === requestedCourse && course.status !== "draft"));
+    if (requestedCourse && requestedGroup) {
+        selectedCourse = requestedCourse;
+        selectedGroup = requestedGroup.id;
+    }
     const course = groups.find(group => group.id === selectedGroup)?.courses.find(item => item.id === selectedCourse);
     if (course?.status === "draft")
         tab = "setup";
     await render();
-    const attempt = new URLSearchParams(window.location.search).get("attempt");
+    const attempt = params.get("attempt");
     if (attempt && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(attempt)) {
         await attemptDetails(attempt);
     }

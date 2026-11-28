@@ -2,6 +2,8 @@ import os
 import unittest
 from datetime import datetime, timedelta, timezone
 from itertools import count
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import psycopg
 from psycopg.rows import dict_row
@@ -67,9 +69,8 @@ class StudyFlowTests(unittest.TestCase):
     def clean_fixture(self):
         self.db.execute("DELETE FROM jobs WHERE id = ANY (%s) OR key LIKE 'test-study-%%'", (self.claimed,))
         self.db.execute("""
-            DELETE FROM jobs WHERE key IN (
-                SELECT 'deliver_grade_delay:' || id FROM attempts
-                WHERE telegram_update_id BETWEEN 900000002000 AND 900000002099
+            DELETE FROM jobs WHERE payload->>'attemptId' IN (
+                SELECT id::text FROM attempts WHERE telegram_update_id BETWEEN 900000002000 AND 900000002099
             )
         """)
         self.db.execute("DELETE FROM telegram_updates WHERE update_id BETWEEN 900000002000 AND 900000002099")
@@ -205,6 +206,50 @@ class StudyFlowTests(unittest.TestCase):
         self.assertEqual(self.bot.messages[-1], original_prompt)
         self.message(STUDENT_CHAT, "Ответ на повторно открытый билет", replacement_id)
         self.assertIn("принят", self.bot.messages[-1]["text"])
+
+    @patch.dict("os.environ", {"MINI_APP_URL": "https://study.example.org/app/?theme=light"})
+    def test_move_to_next_ticket_and_open_course_map_after_portion(self):
+        self.db.execute("""
+            INSERT INTO assignments (course_id, group_id, member_id, day, ticket_id, rubric_id, kind, state)
+            SELECT c.id, c.group_id, m.id, %s, t.id, t.approved_rubric_id, 'daily', 'open'
+            FROM courses AS c JOIN tickets AS t ON t.course_id = c.id
+            JOIN memberships AS m ON m.group_id = c.group_id AND m.user_id = %s
+            WHERE c.id = %s AND t.ordinal IN (1, 2)
+        """, (self.day, STUDENT, COURSE))
+        self.message(STUDENT_CHAT, "/today")
+        first, second = [row[0]["callback_data"] for row in self.bot.messages[-1]["reply_markup"]["inline_keyboard"]]
+        self.callback(STUDENT_CHAT, first)
+        grader = Grader(FakeModel('{"coveredIds":["p2"],"missingIds":["p1","p3"],"errors":[],"feedback":"Разбор"}'))
+
+        def submit():
+            self.assertTrue(self.bot.messages[-1]["reply_markup"]["force_reply"])
+            self.message(STUDENT_CHAT, "Тестовый ответ", len(self.bot.messages))
+            job = self.claim(("grade",))
+            self.assertEqual(handle_grade_job(self.db, job.id, job.lease_until, grader), "done")
+            self.send_all()
+            outcome = self.bot.messages[-1]
+            self.assertIn("Оценка", outcome["text"])
+            self.assertIn("reply_markup", outcome)
+            return outcome
+
+        first_grade = submit()
+        self.assertNotIn("На сегодня всё", first_grade["text"])
+        next_button = first_grade["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(next_button, {"text": "Следующий билет", "callback_data": second})
+        self.callback(OTHER_CHAT, next_button["callback_data"])
+        self.assertIn("недоступен", self.bot.callbacks[-1]["text"])
+        self.callback(STUDENT_CHAT, next_button["callback_data"])
+        self.assertIn("Билет 2", self.bot.messages[-1]["text"])
+
+        final_grade = submit()
+        self.assertIn("На сегодня всё", final_grade["text"])
+        map_button = final_grade["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(map_button["text"], "Моя карта")
+        self.assertEqual(parse_qs(urlsplit(map_button["web_app"]["url"]).query),
+                         {"theme": ["light"], "course": [str(COURSE)]})
+        offset = len(self.bot.messages)
+        self.message(STUDENT_CHAT, "/today")
+        self.assertEqual(sum("На сегодня всё" in msg["text"] for msg in self.bot.messages[offset:]), 1)
 
     def test_expired_post_and_group_summary(self):
         self.scheduled("deliver_morning", expired=True)

@@ -144,7 +144,7 @@ def issue_button(
     return {"inline_keyboard": [[{"text": title, "url": url}]]}
 
 
-def mini_app_button(*, attempt_id: UUID | None = None) -> dict | None:
+def mini_app_button(*, attempt_id: UUID | None = None, course_id: UUID | None = None) -> dict | None:
     value = os.getenv("MINI_APP_URL", "").strip()
     try:
         url = urlsplit(value)
@@ -158,6 +158,12 @@ def mini_app_button(*, attempt_id: UUID | None = None) -> dict | None:
         query.append(("attempt", str(attempt_id)))
         value = url._replace(query=urlencode(query)).geturl()
         label = "Открыть полный разбор"
+    elif course_id is not None:
+        query = [(key, item) for key, item in parse_qsl(url.query, keep_blank_values=True)
+                 if key not in {"course", "attempt"}]
+        query.append(("course", str(course_id)))
+        value = url._replace(query=urlencode(query)).geturl()
+        label = "Моя карта"
     return {"inline_keyboard": [[{"text": label, "web_app": {"url": value}}]]}
 
 

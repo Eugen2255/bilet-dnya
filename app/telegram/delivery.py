@@ -159,8 +159,11 @@ def grade_message(cursor: Cursor, attempt_id: UUID, expected_status: str | None)
     row = cursor.execute("""
         SELECT p.status, COALESCE(appeal.result, p.result) AS result, p.body IS NOT NULL AS can_retry,
             u.dm_chat_id, t.ordinal, m.role, p.graded_at, appeal.state AS appeal_state,
-            r.answer, r.points, r.source_status, r.state AS rubric_state, statement_timestamp() AS read_at
+            r.answer, r.points, r.source_status, r.state AS rubric_state, statement_timestamp() AS read_at,
+            a.member_id, a.day, CASE WHEN c.state = 'active' AND a.day < c.exam_date
+                AND a.day = (statement_timestamp() AT TIME ZONE c.timezone)::date THEN c.id END AS practice_course_id
         FROM attempts AS p JOIN assignments AS a ON a.id = p.assignment_id
+        JOIN courses AS c ON c.id = a.course_id
         JOIN memberships AS m ON m.id = a.member_id JOIN users AS u ON u.id = m.user_id
         JOIN tickets AS t ON t.id = a.ticket_id JOIN rubrics AS r ON r.id = a.rubric_id
         LEFT JOIN appeals AS appeal ON appeal.attempt_id = p.id
@@ -185,8 +188,14 @@ def grade_message(cursor: Cursor, attempt_id: UUID, expected_status: str | None)
         }.get(row["appeal_state"])
         score, *sections = grade_sections(row)
         prefix = "\n\n".join(filter(None, (heading, score)))
-        text = "\n\n".join((prefix, *sections))
         buttons = []
+        if row["role"] == "student" and row["practice_course_id"] is not None:
+            complete, navigation = grade_navigation(cursor, row, attempt_id)
+            if complete:
+                sections.append("На сегодня всё.")
+            if navigation:
+                buttons.extend(navigation["inline_keyboard"])
+        text = "\n\n".join((prefix, *sections))
         if len(text.encode("utf-16-le")) > GRADE_TEXT_LIMIT * 2:
             detail = mini_app_button(attempt_id=attempt_id)
             if detail:
@@ -204,6 +213,29 @@ def grade_message(cursor: Cursor, attempt_id: UUID, expected_status: str | None)
     else:
         return None
     return Outbound(payload, attempt_id=attempt_id, receipt="grade" if row["status"] == "graded" else None)
+
+
+def grade_navigation(cursor: Cursor, row: dict, attempt_id: UUID) -> tuple[bool, dict | None]:
+    course_id = row["practice_course_id"]
+    portion = cursor.execute("""
+        SELECT a.id, a.state, r.state AS rubric_state, p.id AS attempt_id, p.submitted_at
+        FROM assignments AS a JOIN tickets AS t ON t.id = a.ticket_id
+        JOIN rubrics AS r ON r.id = a.rubric_id LEFT JOIN attempts AS p ON p.assignment_id = a.id
+        WHERE a.course_id = %s AND a.member_id = %s AND a.day = %s
+        ORDER BY CASE a.kind WHEN 'repeat' THEN 0 ELSE 1 END, t.ordinal
+    """, (course_id, row["member_id"], row["day"])).fetchall()
+    next_ticket = next((ticket for ticket in portion if ticket["state"] == "open"
+                        and ticket["rubric_state"] == "approved" and ticket["attempt_id"] is None), None)
+    if next_ticket:
+        return False, {"inline_keyboard": [[
+            {"text": "Следующий билет", "callback_data": f"ticket:{next_ticket['id']}"}
+        ]]}
+    if portion and all(ticket["attempt_id"] is not None for ticket in portion):
+        # Attach completion once, including when /today recovers several grades.
+        latest = max(portion, key=lambda ticket: (ticket["submitted_at"], ticket["attempt_id"]))
+        if latest["attempt_id"] == attempt_id:
+            return True, mini_app_button(course_id=course_id)
+    return False, None
 
 
 def grade_sections(row: dict) -> list[str]:

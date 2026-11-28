@@ -194,7 +194,17 @@ class DemoFlowTests(unittest.TestCase):
         })
         self.assertEqual(approved.json()["status"], "approved", approved.text)
         started = admin.post(path + "/activate", headers=activate, json={})
-        self.assertEqual(started.json(), {"status": "active", "dailyTarget": 1}, started.text)
+        self.assertEqual(started.status_code, 200, started.text)
+        summary = started.json()
+        self.assertEqual((summary["status"], summary["dailyTarget"], summary["approvedRubrics"], summary["timezone"]),
+                         ("active", 1, 1, zone.key))
+        course = self.db.execute("SELECT * FROM courses WHERE id = %s", (self.course_id,)).fetchone()
+        start = course["schedule_from"]
+        start_day = start.astimezone(zone).date()
+        expected = day_window(course, start_day, zone).morning
+        if expected < start:
+            expected = day_window(course, start_day + timedelta(days=1), zone).morning
+        self.assertEqual(datetime.fromisoformat(summary["firstPublicationAt"]), expected)
         return path, UUID(ticket["id"])
 
     @staticmethod

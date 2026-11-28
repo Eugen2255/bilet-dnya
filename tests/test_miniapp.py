@@ -3,7 +3,7 @@ import hmac
 import json
 import os
 import unittest
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -17,6 +17,7 @@ from psycopg.types.json import Jsonb
 
 from app.imports.service import handle_import_job
 from app.main import app
+from app.miniapp.courses import first_publication
 from app.miniapp.errors import ApiError
 from app.miniapp.security import verify_init_data
 from app.queue import claim_job
@@ -58,6 +59,20 @@ class InitDataTests(unittest.TestCase):
             with self.assertRaises(ApiError) as error:
                 verify_init_data(signed_data(STUDENT, time), BOT_TEST_TOKEN, now)
             self.assertEqual(error.exception.code, "AUTH_EXPIRED")
+
+
+class FirstPublicationTests(unittest.TestCase):
+    def test_first_publication_uses_local_weekdays_and_adjusted_dst_time(self):
+        course = {
+            "timezone": "America/New_York", "exam_date": date(2026, 3, 17), "weekdays": [7],
+            "morning_at": time(2, 30), "evening_at": time(20),
+        }
+        sunday = datetime(2026, 3, 8, 7, tzinfo=timezone.utc)
+        self.assertEqual(first_publication(course, sunday), sunday)
+        self.assertEqual(first_publication(course, sunday + timedelta(seconds=1)),
+                         datetime(2026, 3, 15, 6, 30, tzinfo=timezone.utc))
+        course["exam_date"] = date(2026, 3, 15)
+        self.assertIsNone(first_publication(course, sunday + timedelta(seconds=1)))
 
 
 @unittest.skipUnless(os.getenv("BILET_TEST_DATABASE_URL"), "Requires a dedicated test PostgreSQL")
@@ -240,7 +255,9 @@ class MiniAppTests(unittest.TestCase):
         self.check_error(organizer.put(rubric_path, headers=write, json=rubric), 409, "STATE_CONFLICT")
         self.check_error(organizer.post(course_path + "/activate", headers=activation, json={}), 409, "LOAD_ACK_REQUIRED")
         active = organizer.post(course_path + "/activate", headers=activation, json={"acknowledgeLoad": True})
-        self.assertEqual(active.json(), {"status": "active", "dailyTarget": 2}, active.text)
+        first = datetime.combine(tomorrow, time(9), timezone.utc)
+        self.assertEqual(active.json(), {"status": "active", "dailyTarget": 2, "approvedRubrics": 1,
+                                         "firstPublicationAt": first.isoformat(), "timezone": "UTC"}, active.text)
         self.assertEqual(organizer.post(course_path + "/activate", headers=activation,
                                         json={"acknowledgeLoad": True}).json(), active.json())
         self.assertEqual(organizer.post(course_path + "/pause", headers=write).json()["status"], "paused")
