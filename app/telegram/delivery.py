@@ -22,6 +22,7 @@ class Outbound:
     prompt_id: UUID | None = None
     attempt_id: UUID | None = None
     receipt: str | None = None
+    previous_prompt_message_id: int | None = None
 
 
 def ready_delivery(cursor: Cursor, job: Job, username: str = "") -> Outbound | None:
@@ -49,12 +50,12 @@ def ready_delivery(cursor: Cursor, job: Job, username: str = "") -> Outbound | N
             return grade_message(cursor, UUID(payload["attemptId"]), "submitted")
         if job.type == "telegram_prompt":
             row = open_assignment(cursor, UUID(payload["assignmentId"]))
-            if row and row["dm_message_id"] is None:
+            if row:
                 return Outbound({
                     "chat_id": row["dm_chat_id"],
                     "text": f"Билет {row['ordinal']}. {row['question']}\n\nОтветьте на это сообщение в 2–3 предложениях.",
                     "reply_markup": {"force_reply": True, "input_field_placeholder": "Ваш ответ"},
-                }, prompt_id=row["id"])
+                }, prompt_id=row["id"], previous_prompt_message_id=row["dm_message_id"])
             return None
         return scheduled_message(cursor, job.type, payload, username)
     except (AttributeError, KeyError, TypeError, ValueError):

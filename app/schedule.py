@@ -90,9 +90,18 @@ def schedule_courses(connection: Connection, now: datetime) -> None:
                 for job_type, due in zip(SCHEDULE_TYPES, (window.morning, window.evening), strict=True):
                     cursor.execute("""
                         INSERT INTO jobs (key, type, payload, run_at) VALUES (%s, %s, %s, %s)
-                        ON CONFLICT (key) DO UPDATE SET run_at = EXCLUDED.run_at
-                        WHERE jobs.state = 'queued' AND jobs.run_at <> EXCLUDED.run_at
-                    """, (f"{job_type}:{course['id']}:{day}", job_type, payload, due))
+                        ON CONFLICT (key) DO UPDATE SET run_at = EXCLUDED.run_at, state = 'queued',
+                            tries = CASE WHEN jobs.state = 'done' THEN 0 ELSE jobs.tries END,
+                            result = CASE WHEN jobs.state = 'done' THEN NULL ELSE jobs.result END
+                        WHERE (jobs.state = 'queued' AND jobs.run_at <> EXCLUDED.run_at)
+                            OR (%s AND jobs.state = 'done'
+                                AND jobs.result = '{"skipped": "course_unavailable"}'::jsonb
+                                AND jobs.run_at < EXCLUDED.run_at
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM group_days WHERE course_id = %s AND day = %s
+                                ))
+                    """, (f"{job_type}:{course['id']}:{day}", job_type, payload, due,
+                          job_type == "morning" and now < window.evening, course["id"], day))
                 if offset:
                     break
 

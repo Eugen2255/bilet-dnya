@@ -177,8 +177,8 @@ def handle_reply_job(connection: Connection, job: Job, bot: BotAPI, *, pace: boo
             if outbound.prompt_id is not None:
                 cursor.execute("""
                     UPDATE assignments SET dm_message_id = %s WHERE id = %s AND state = 'open'
-                        AND dm_message_id IS NULL
-                """, (message_id, outbound.prompt_id))
+                        AND dm_message_id IS NOT DISTINCT FROM %s
+                """, (message_id, outbound.prompt_id, outbound.previous_prompt_message_id))
             result = {"messageId": message_id} if message_id is not None else {}
             return finish_job(cursor, job, "done", result, clear_payload=True)
         if error.code == 429:

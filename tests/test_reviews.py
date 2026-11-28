@@ -262,7 +262,9 @@ class ReviewTests(unittest.TestCase):
         current = self.db.execute("SELECT state, rubric_id, dm_message_id FROM assignments WHERE id = %s",
                                   (open_assignment,)).fetchone()
         self.assertEqual(current, {"state": "open", "rubric_id": approved, "dm_message_id": assignment["dm_message_id"]})
-        self.assertIn("Ответьте", self.callback(reader, f"ticket:{open_assignment}"))
+        self.assertEqual(self.callback(reader, f"ticket:{open_assignment}"), "Отправляю билет заново.")
+        self.assertEqual(handle_reply_job(self.db, self.claim("telegram_prompt"), self.bot), "done")
+        self.assertTrue(self.bot.messages[-1]["reply_markup"]["force_reply"])
         self.assertEqual(self.db.execute("SELECT state FROM assignments WHERE id = %s",
                                          (old_assignment,)).fetchone()["state"], "revoked")
         self.assertEqual(self.db.execute("""

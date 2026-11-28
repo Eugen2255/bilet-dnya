@@ -119,6 +119,28 @@ class ImportFormatTests(unittest.TestCase):
             draft_questions("я" * 501, "long.txt")
         self.assertEqual(error.exception.code, "QUESTION_TOO_LONG")
 
+    def test_numbered_questions_keep_bullet_subpoints_after_extraction(self):
+        source = "\n".join(
+            f"{i}. Вопрос {i}?\n  - Первый подпункт\n  • Второй подпункт\n  - Третий подпункт"
+            for i in range(1, 17)
+        )
+        pages = self.extract("questions.txt", source.encode())
+        questions, warnings, used = draft_questions(pages[0]["text"], "questions.txt")
+        self.assertEqual(questions, [
+            {"ordinal": i, "text": f"Вопрос {i}? - Первый подпункт • Второй подпункт - Третий подпункт"}
+            for i in range(1, 17)
+        ])
+        self.assertEqual(warnings, [])
+        self.assertFalse(used)
+
+    def test_bullet_only_questions_remain_separate(self):
+        questions, _, used = draft_questions("- Что такое ключ?\n• Что такое транзакция?", "questions.txt")
+        self.assertEqual(questions, [
+            {"ordinal": 1, "text": "Что такое ключ?"},
+            {"ordinal": 2, "text": "Что такое транзакция?"},
+        ])
+        self.assertFalse(used)
+
 
 @unittest.skipUnless(os.getenv("BILET_TEST_DATABASE_URL"), "Requires a seeded test PostgreSQL")
 class ImportJobTests(unittest.TestCase):

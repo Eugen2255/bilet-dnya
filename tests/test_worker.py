@@ -7,12 +7,14 @@ from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.rows import dict_row
 
+from app.miniapp.courses import save_schedule, set_paused
 from app.queue import claim_job
 from app.schedule import handle_schedule_job, local_time_utc, schedule_courses
 
 
 COURSE = UUID("40000000-0000-4000-8000-000000000001")
 GROUP = UUID("10000000-0000-4000-8000-000000000001")
+ORGANIZER = UUID("20000000-0000-4000-8000-000000000001")
 STUDENT = UUID("20000000-0000-4000-8000-000000000002")
 DAY = date(2035, 1, 20)
 MORNING = datetime(2035, 1, 20, 2, tzinfo=timezone.utc)
@@ -54,6 +56,44 @@ class WorkerTests(unittest.TestCase):
             UPDATE jobs SET run_at = clock_timestamp() - interval '1 minute'
             WHERE key = %s RETURNING id
         """, (f"{kind}:{COURSE}:{day}",)).fetchone()["id"]
+
+    def test_morning_skipped_while_paused_reschedules_to_later_today(self):
+        with self.db.transaction(force_rollback=True):
+            schedule_courses(self.db, MORNING - timedelta(minutes=1))
+            self.assertEqual(set_paused(self.db, ORGANIZER, COURSE, True), {"status": "paused"})
+            morning_id = self.make_due("morning")
+            job = claim_job(self.db, ("morning",), 30)
+            self.assertEqual(job.id, morning_id)
+            self.db.execute("UPDATE jobs SET run_at = %s WHERE id = %s", (MORNING, morning_id))
+            self.assertEqual(handle_schedule_job(self.db, job, MORNING), "done")
+            skipped = self.db.execute("SELECT result FROM jobs WHERE id = %s", (morning_id,)).fetchone()
+            self.assertEqual(skipped["result"], {"skipped": "course_unavailable"})
+
+            save_schedule(self.db, ORGANIZER, COURSE, {"morningAt": "10:00"})
+            self.assertEqual(set_paused(self.db, ORGANIZER, COURSE, False), {"status": "active"})
+            resumed = MORNING + timedelta(minutes=30)
+            self.db.execute("UPDATE courses SET schedule_from = %s WHERE id = %s", (resumed, COURSE))
+            schedule_courses(self.db, resumed)
+            moved = MORNING + timedelta(hours=1)
+            current = self.db.execute("""
+                SELECT state, run_at, tries, result FROM jobs WHERE id = %s
+            """, (morning_id,)).fetchone()
+            self.assertEqual(current, {"state": "queued", "run_at": moved, "tries": 0, "result": None})
+
+            self.make_due("morning")
+            job = claim_job(self.db, ("morning",), 30)
+            self.assertEqual(job.id, morning_id)
+            self.assertEqual(handle_schedule_job(self.db, job, moved), "done")
+            save_schedule(self.db, ORGANIZER, COURSE, {"morningAt": "11:00"})
+            schedule_courses(self.db, moved + timedelta(minutes=30))
+            result = self.db.execute("SELECT state, result FROM jobs WHERE id = %s", (morning_id,)).fetchone()
+            self.assertEqual(result["state"], "done")
+            self.assertIn("groupDayId", result["result"])
+            deliveries = self.db.execute("""
+                SELECT key FROM jobs WHERE type = 'deliver_morning' AND payload->>'courseId' = %s
+                    AND payload->>'day' = %s
+            """, (str(COURSE), DAY.isoformat())).fetchall()
+            self.assertEqual(len(deliveries), 1)
 
     def test_daily_run_leases_delivery_and_cutoff(self):
         extra_user = self.db.execute("""

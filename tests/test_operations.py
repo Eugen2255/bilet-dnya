@@ -270,13 +270,20 @@ class OperationsTests(unittest.TestCase):
         self.assertFalse(worker.is_alive())
 
     def test_answer_waits_for_an_inflight_prompt_receipt(self):
+        self.check_answer_waits_for_an_inflight_prompt_receipt(replacement=False)
+
+    def test_answer_waits_for_an_inflight_replacement_prompt_receipt(self):
+        self.check_answer_waits_for_an_inflight_prompt_receipt(replacement=True)
+
+    def check_answer_waits_for_an_inflight_prompt_receipt(self, *, replacement):
         student = STUDENTS[0]
         self.member(student)
         course, ticket, rubric = self.course()
         self.assignment(course, ticket, rubric, student)
         assignment = self.db.execute("""
-            UPDATE assignments SET dm_message_id = NULL WHERE course_id = %s RETURNING id
-        """, (course,)).fetchone()["id"]
+            UPDATE assignments SET dm_message_id = CASE WHEN %s THEN dm_message_id END
+            WHERE course_id = %s RETURNING id
+        """, (replacement, course)).fetchone()["id"]
         prompt_key = f"telegram_prompt:{assignment}"
         self.addCleanup(self.db.execute, "DELETE FROM jobs WHERE key = %s", (prompt_key,))
         with self.db.cursor() as cursor:

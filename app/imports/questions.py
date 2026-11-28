@@ -18,7 +18,10 @@ QUESTION_PROMPT = """Выдели экзаменационные вопросы 
 def draft_questions(
     text: str, filename: str, suggest: Callable[[list[dict[str, str]]], str] | None = None
 ) -> tuple[list[dict], list[str], bool]:
-    markers = list(re.finditer(r"(?m)^[ \t]*(?:\d{1,3}[.)]|[•-])[ \t]+", text))
+    markers = list(re.finditer(r"(?m)^[ \t]*(?:(?P<number>\d{1,3}[.)])|[•-])[ \t]+", text))
+    first_numbered = next((marker.start() for marker in markers if marker["number"]), len(text))
+    # Document extraction can remove indentation from bullet subpoints.
+    markers = [marker for marker in markers if marker["number"] or marker.start() < first_numbered]
     if markers:
         boundaries = [marker.start() for marker in markers[1:]] + [len(text)]
         items = [text[marker.end():end] for marker, end in zip(markers, boundaries, strict=True)]

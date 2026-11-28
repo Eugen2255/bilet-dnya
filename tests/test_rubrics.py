@@ -15,7 +15,8 @@ from app.imports.service import Upload, create_import, handle_import_job, read_i
 from app.queue import claim_job
 from app.rubrics.drafts import generate_draft
 from app.rubrics.generation import handle_index_job, handle_rubric_job, split_material
-from app.rubrics.service import confirm_import, list_tickets, read_source_chunk, update_rubric
+from app.rubrics.retry import REGENERATE_JOB_TYPE, handle_regenerate_job, request_rubric_generation
+from app.rubrics.service import add_question, confirm_import, list_tickets, read_source_chunk, update_rubric
 from test_imports import EDITOR, STUDENT_MEMBER
 
 
@@ -173,6 +174,57 @@ class RubricIntegrationTests(unittest.TestCase):
         with self.assertRaises(ImportProblem) as active:
             confirm_import(self.db, fresh, EDITOR, "confirm-2", questions)
         self.assertEqual(active.exception.code, "STATE_CONFLICT")
+
+    def test_single_question_generation_and_retry_use_existing_course_materials(self):
+        course = self.course("Курс с материалами")
+        other = self.course("Другой курс с теми же материалами")
+        question = "Объясните первичный ключ"
+        questions = [{"ordinal": 1, "text": question}]
+        for source_course in (course, other):
+            import_id = self.imported(source_course, "sources")
+            confirm_import(self.db, import_id, EDITOR, "confirm", questions)
+            self.assertEqual(handle_index_job(self.db, claim_job(self.db, ("index_import",), 60)), "done")
+            self.assertEqual(handle_rubric_job(self.db, claim_job(self.db, ("generate_rubric",), 60)), "done")
+
+        fragment = self.db.execute("SELECT id FROM chunks WHERE course_id = %s", (course,)).fetchone()["id"]
+        added = add_question(self.db, course, EDITOR, "single", question)
+        ticket_id = UUID(added["ticketId"])
+
+        def fake_model(messages):
+            fragments = json.loads(messages[-1]["content"])["fragments"]
+            self.assertEqual([row["id"] for row in fragments], [str(fragment)])
+            return json.dumps({
+                "answer": "Короткий ответ.", "points": [
+                    {"text": text, "citation": {"chunkId": str(fragment), "quote": text}} for text in PASSAGES
+                ],
+            })
+
+        initial_job = claim_job(self.db, ("generate_rubric",), 60)
+        self.assertEqual(handle_rubric_job(self.db, initial_job, suggest=fake_model), "done")
+        self.assertEqual(list_tickets(self.db, course, EDITOR)["items"][-1]["rubric"]["sourceStatus"], "sourced")
+
+        update_rubric(self.db, ticket_id, EDITOR, base_version=1, answer="", points=[], approve=False)
+        request_rubric_generation(self.db, ticket_id, EDITOR, 2)
+        retry_job = claim_job(self.db, (REGENERATE_JOB_TYPE,), 60)
+        self.assertEqual(handle_regenerate_job(self.db, retry_job, suggest=fake_model), "done")
+        rubric = list_tickets(self.db, course, EDITOR)["items"][-1]["rubric"]
+        self.assertEqual([point["citation"]["chunkId"] for point in rubric["points"]], [str(fragment)] * 3)
+
+        replacement = self.imported(course, "replacement", material=False)
+        confirm_import(self.db, replacement, EDITOR, "confirm", questions)
+        self.assertEqual(handle_index_job(self.db, claim_job(self.db, ("index_import",), 60)), "done")
+
+        def fake_bulk_model(messages):
+            self.assertEqual(json.loads(messages[-1]["content"])["fragments"], [])
+            return json.dumps({
+                "answer": "Короткий ответ.", "points": [{"text": text, "citation": None} for text in PASSAGES],
+            })
+
+        bulk_job = claim_job(self.db, ("generate_rubric",), 60)
+        self.assertEqual(handle_rubric_job(self.db, bulk_job, suggest=fake_bulk_model), "done")
+        rubric = list_tickets(self.db, course, EDITOR)["items"][0]["rubric"]
+        self.assertEqual(rubric["answer"], "Короткий ответ.")
+        self.assertEqual(rubric["sourceStatus"], "unsourced")
 
     def test_generation_waits_after_rate_limit_then_offers_retry(self):
         course = self.course("Без материалов")

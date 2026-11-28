@@ -74,6 +74,7 @@ class StudyFlowTests(unittest.TestCase):
         """)
         self.db.execute("DELETE FROM telegram_updates WHERE update_id BETWEEN 900000002000 AND 900000002099")
         self.db.execute("DELETE FROM assignments WHERE course_id = %s AND day = %s", (COURSE, self.day))
+        self.db.execute("DELETE FROM daily_portions WHERE course_id = %s AND day = %s", (COURSE, self.day))
         self.db.execute("DELETE FROM group_days WHERE course_id = %s AND day = %s", (COURSE, self.day))
         self.db.execute("UPDATE users SET dm_chat_id = %s WHERE id = %s", (self.previous_chat, STUDENT))
 
@@ -180,6 +181,30 @@ class StudyFlowTests(unittest.TestCase):
         self.assertIn("Оценка 2/5", self.bot.messages[-1]["text"])
         self.assertIn("Эталон", self.bot.messages[-1]["text"])
         self.assertEqual(self.bot.messages[-1]["chat_id"], STUDENT_CHAT)
+
+    def test_can_request_the_ticket_again_after_the_prompt_is_deleted(self):
+        self.message(STUDENT_CHAT, "/today")
+        choice = self.bot.messages[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.callback(STUDENT_CHAT, choice)
+        assignment_id = self.db.execute("""
+            SELECT id FROM assignments WHERE course_id = %s AND day = %s
+        """, (COURSE, self.day)).fetchone()["id"]
+        original_id = len(self.bot.messages)
+        original_prompt = self.bot.messages[-1]
+
+        self.bot.fail = True
+        self.callback(STUDENT_CHAT, choice)
+        self.assertEqual(self.db.execute(
+            "SELECT dm_message_id FROM assignments WHERE id = %s", (assignment_id,)
+        ).fetchone()["dm_message_id"], original_id)
+
+        self.bot.fail = False
+        self.callback(STUDENT_CHAT, choice)
+        replacement_id = len(self.bot.messages)
+        self.assertGreater(replacement_id, original_id)
+        self.assertEqual(self.bot.messages[-1], original_prompt)
+        self.message(STUDENT_CHAT, "Ответ на повторно открытый билет", replacement_id)
+        self.assertIn("принят", self.bot.messages[-1]["text"])
 
     def test_expired_post_and_group_summary(self):
         self.scheduled("deliver_morning", expired=True)

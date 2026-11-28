@@ -161,7 +161,7 @@ def prompt_receipt_pending(cursor: Cursor, event: StudyEvent, received_at: datet
             AND EXISTS (
                 SELECT FROM assignments_for_reply AS a
                 JOIN jobs AS j ON j.key = 'telegram_prompt:' || a.id::text
-                WHERE a.state = 'open' AND a.dm_message_id IS NULL AND j.state = 'running'
+                WHERE a.state = 'open' AND j.state = 'running'
                     AND j.result = '{"sending": true}'::jsonb AND j.lease_until > clock_timestamp()
             ) AS pending
     """, (event.user_id, event.chat_id, received_at, received_at, event.message_id)).fetchone()["pending"]
@@ -223,15 +223,13 @@ def choose_ticket(cursor: Cursor, event: StudyEvent, assignment_id: UUID) -> str
         return "Эталон проверяет преподаватель. Выберите доступный билет через /today."
     if row["state"] != "open":
         return "Этот билет сейчас недоступен."
-    if row["dm_message_id"] is not None:
-        return "Ответьте на сообщение бота с этим билетом."
     cursor.execute("""
         INSERT INTO jobs (key, type, payload) VALUES (%s, 'telegram_prompt', %s)
         ON CONFLICT (key) DO UPDATE SET state = 'queued', run_at = clock_timestamp(), tries = 0,
             result = NULL, payload = EXCLUDED.payload
         WHERE jobs.state IN ('failed', 'delivery_unknown', 'done')
     """, (f"telegram_prompt:{assignment_id}", Jsonb({"assignmentId": str(assignment_id)})))
-    return "Открываю билет."
+    return "Отправляю билет заново." if row["dm_message_id"] is not None else "Открываю билет."
 
 
 def retry_grade(cursor: Cursor, event: StudyEvent, attempt_id: UUID) -> str:
