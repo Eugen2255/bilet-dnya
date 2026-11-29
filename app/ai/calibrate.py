@@ -1,7 +1,6 @@
 import argparse
 import hashlib
 import json
-import os
 from dataclasses import replace
 from datetime import datetime, timezone
 from math import ceil
@@ -12,7 +11,7 @@ from typing import Literal
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from app.ai.client import ChatClient, ModelError
+from app.ai.client import ChatClient, ModelError, review_client
 from app.ai.grading import PROMPT_VERSION, Grader, RubricPoint
 
 
@@ -120,9 +119,9 @@ def evaluate(dataset: Dataset, grader: Grader, pause: float = 0) -> dict:
 
 def calibration_client(profile: str, model_id: str | None) -> ChatClient:
     if profile == "review":
-        primary = ChatClient.from_env()
-        review = os.getenv("MODEL_REVIEW_ID", "").strip() or primary.model
-        return replace(primary, model=model_id or review)
+        # Match the worker: a separate review endpoint, a review model ID, or the primary model.
+        client = review_client() or ChatClient.from_env()
+        return replace(client, model=model_id) if model_id else client
     prefix = f"MODEL_{profile.upper()}"
     return ChatClient.from_env(prefix, model_id=model_id)
 
@@ -159,7 +158,7 @@ def main() -> None:
         client = replace(client, thinking=args.thinking == "on")
     report = {
         "measuredAt": datetime.now(timezone.utc).isoformat(), "datasetSha256": checksum, "profile": args.profile,
-        "thinking": client.thinking,
+        "thinking": client.thinking, "reasoningEffort": client.reasoning_effort,
         **evaluate(dataset, Grader(client), args.pause),
     }
     if args.output:

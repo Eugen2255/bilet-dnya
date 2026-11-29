@@ -3,7 +3,7 @@ import os
 import unittest
 from unittest.mock import MagicMock, patch
 
-from app.ai.client import ChatClient, ModelError
+from app.ai.client import ChatClient, ModelError, review_client
 from app.ai.grading import Grader, RubricPoint
 
 
@@ -58,6 +58,7 @@ class GradingTests(unittest.TestCase):
             self.assertEqual(client.complete([{"role": "user", "content": "Ответ"}]), "{}")
         request = opener.open.call_args.args[0]
         self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
+        self.assertEqual(request.get_header("User-agent"), "BiletDnya/0.1")
         self.assertEqual(request.full_url, endpoint)
         self.assertEqual(opener.open.call_args.kwargs["timeout"], 12)
         self.assertEqual(json.loads(request.data), {
@@ -76,3 +77,39 @@ class GradingTests(unittest.TestCase):
         body = request.call_args.args[1]
         self.assertEqual(body["model"], "calibrated-model")
         self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertNotIn("reasoning_effort", body)
+
+    def test_groq_profile_sends_reasoning_effort_without_template_options(self):
+        env = {"MODEL_FALLBACK_URL": "https://api.groq.com/openai/v1/chat/completions",
+               "MODEL_FALLBACK_ID": "qwen/qwen3.8-27b", "MODEL_FALLBACK_API_KEY": "fixture-groq-key",
+               "MODEL_FALLBACK_THINKING": "", "MODEL_FALLBACK_REASONING_EFFORT": "None"}
+        with patch.dict(os.environ, env):
+            client = ChatClient.from_env("MODEL_FALLBACK")
+        response = {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}
+        with patch.object(ChatClient, "_request_json", return_value=response) as request:
+            client.complete([{"role": "user", "content": "Тест"}])
+        body = request.call_args.args[1]
+        self.assertEqual((body["model"], body["reasoning_effort"]), ("qwen/qwen3.8-27b", "none"))
+        self.assertNotIn("chat_template_kwargs", body)
+        with patch.dict(os.environ, {**env, "MODEL_FALLBACK_REASONING_EFFORT": "maximal"}), \
+                self.assertRaisesRegex(ValueError, "^MODEL_FALLBACK: .*reasoning effort"):
+            ChatClient.from_env("MODEL_FALLBACK")
+        with patch.dict(os.environ, {**env, "MODEL_FALLBACK_URL": "https://api.groq.com/openai/v1"}), \
+                self.assertRaisesRegex(ValueError, "^MODEL_FALLBACK: .*chat completions endpoint"):
+            ChatClient.from_env("MODEL_FALLBACK")
+
+    def test_review_client_uses_its_own_endpoint_or_primary_model(self):
+        primary = ChatClient("https://primary.invalid/api/chat/completions", "flash", "primary-key", thinking=False)
+        review = {"MODEL_REVIEW_URL": "https://api.groq.com/openai/v1/chat/completions",
+                  "MODEL_REVIEW_ID": "qwen/qwen3.8-27b", "MODEL_REVIEW_API_KEY": "review-key",
+                  "MODEL_REVIEW_THINKING": "", "MODEL_REVIEW_REASONING_EFFORT": "none"}
+        with patch.dict(os.environ, review):
+            client = review_client(primary)
+        self.assertEqual((client.url, client.model, client.api_key, client.thinking, client.reasoning_effort),
+                         (review["MODEL_REVIEW_URL"], "qwen/qwen3.8-27b", "review-key", None, "none"))
+        with patch.dict(os.environ, {"MODEL_REVIEW_URL": "", "MODEL_REVIEW_ID": "larger"}):
+            client = review_client(primary)
+        self.assertEqual((client.url, client.model, client.api_key, client.thinking),
+                         (primary.url, "larger", "primary-key", False))
+        with patch.dict(os.environ, {"MODEL_REVIEW_URL": "", "MODEL_REVIEW_ID": ""}):
+            self.assertIsNone(review_client(primary))

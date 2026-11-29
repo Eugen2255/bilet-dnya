@@ -11,7 +11,7 @@ python -m app.ai.calibrate evals/answer-calibration-v1.json --model-id qwen3.8-f
 python -m app.ai.calibrate evals/answer-calibration-v1.json --profile fallback --output data/calibration-fallback.json
 ```
 
-Профиль `primary` читает `MODEL_PRIMARY_*`, профиль `review` использует основной endpoint и `MODEL_REVIEW_ID`, профиль `fallback` читает `MODEL_FALLBACK_*`. `--model-id` и `--thinking` задают параметры одного прогона. `--pause` задаёт интервал между запросами в секундах. Команда оценивает каждый профиль отдельно одним адаптером `Grader` и сохраняет ID и категорию синтетического примера, ожидаемый и полученный баллы, код сбоя и время запроса.
+Профиль `primary` читает `MODEL_PRIMARY_*`, профиль `review` читает `MODEL_REVIEW_*` при заданном `MODEL_REVIEW_URL`, иначе использует основной endpoint и `MODEL_REVIEW_ID`, профиль `fallback` читает `MODEL_FALLBACK_*`. `--model-id` и `--thinking` задают параметры одного прогона. `--pause` задаёт интервал между запросами в секундах. Команда оценивает каждый профиль отдельно одним адаптером `Grader` и сохраняет ID и категорию синтетического примера, ожидаемый и полученный баллы, код сбоя и время запроса.
 
 Опция `--thinking off` отправляет поддерживаемый Qwen параметр `chat_template_kwargs.enable_thinking=false`. Для соответствующей настройки воркера задайте `MODEL_PRIMARY_THINKING=false` или `MODEL_FALLBACK_THINKING=false` для конкретного endpoint с поддержкой параметра. Для прогона `calibration-flash-default.json` оставьте `MODEL_PRIMARY_THINKING` пустым. [Qwen vLLM deployment](https://github.com/QwenLM/Qwen3/blob/main/docs/source/deployment/vllm.md)
 

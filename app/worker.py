@@ -2,7 +2,6 @@ import logging
 import os
 import signal
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import BoundedSemaphore, Event
@@ -12,6 +11,7 @@ import psycopg
 from dotenv import load_dotenv
 from psycopg.types.json import Jsonb
 
+from app.ai.client import review_client
 from app.ai.digest import DIGEST_JOB_TYPE, handle_digest_note_job
 from app.ai.grading import Grader
 from app.ai.jobs import handle_appeal_job, handle_grade_job
@@ -224,10 +224,11 @@ def main() -> None:
     if os.getenv("MODEL_PRIMARY_URL") or os.getenv("MODEL_PRIMARY_ID"):
         try:
             grader = Grader.from_env()
-            if review_model := os.getenv("MODEL_REVIEW_ID", "").strip():
-                reviewer = Grader(replace(grader.primary, model=review_model), grader.fallback)
+            if review := review_client(grader.primary):
+                reviewer = Grader(review, grader.fallback)
             else:
-                logger.warning("MODEL_REVIEW_ID is unset. Appeals repeat the primary grading request.")
+                logger.warning("MODEL_REVIEW_URL and MODEL_REVIEW_ID are unset. "
+                               "Appeals repeat the primary grading request.")
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
     else:
