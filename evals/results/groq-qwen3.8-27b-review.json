@@ -1,0 +1,344 @@
+{
+  "measuredAt": "2026-11-29T14:25:45.214078+00:00",
+  "datasetSha256": "2b689e0474aedbf1d00218e653724d1226dd6bf337a62fa12d608f65f939da17",
+  "profile": "review",
+  "thinking": null,
+  "reasoningEffort": "none",
+  "promptVersion": "grade-v1",
+  "model": "qwen/qwen3.8-27b",
+  "annotationSource": "codex_rubric_annotation_on_synthetic_answers",
+  "targetWithinOneRate": 0.85,
+  "targetMet": true,
+  "overall": {
+    "total": 36,
+    "rated": 36,
+    "failed": 0,
+    "exact": 36,
+    "withinOne": 36,
+    "withinOneRate": 1.0,
+    "meanAbsoluteError": 0.0,
+    "latencyP95Ms": 1273
+  },
+  "byCategory": {
+    "factual_error": {
+      "total": 12,
+      "rated": 12,
+      "failed": 0,
+      "exact": 12,
+      "withinOne": 12,
+      "withinOneRate": 1.0,
+      "meanAbsoluteError": 0.0,
+      "latencyP95Ms": 1273
+    },
+    "paraphrase": {
+      "total": 12,
+      "rated": 12,
+      "failed": 0,
+      "exact": 12,
+      "withinOne": 12,
+      "withinOneRate": 1.0,
+      "meanAbsoluteError": 0.0,
+      "latencyP95Ms": 2065
+    },
+    "partial": {
+      "total": 12,
+      "rated": 12,
+      "failed": 0,
+      "exact": 12,
+      "withinOne": 12,
+      "withinOneRate": 1.0,
+      "meanAbsoluteError": 0.0,
+      "latencyP95Ms": 1122
+    }
+  },
+  "cases": [
+    {
+      "id": "pk-01",
+      "category": "paraphrase",
+      "expected": 5,
+      "actual": 5,
+      "latencyMs": 291,
+      "error": null
+    },
+    {
+      "id": "pk-02",
+      "category": "paraphrase",
+      "expected": 5,
+      "actual": 5,
+      "latencyMs": 358,
+      "error": null
+    },
+    {
+      "id": "pk-03",
+      "category": "partial",
+      "expected": 3,
+      "actual": 3,
+      "latencyMs": 319,
+      "error": null
+    },
+    {
+      "id": "pk-04",
+      "category": "partial",
+      "expected": 2,
+      "actual": 2,
+      "latencyMs": 525,
+      "error": null
+    },
+    {
+      "id": "pk-05",
+      "category": "factual_error",
+      "expected": 2,
+      "actual": 2,
+      "latencyMs": 436,
+      "error": null
+    },
+    {
+      "id": "pk-06",
+      "category": "factual_error",
+      "expected": 0,
+      "actual": 0,
+      "latencyMs": 726,
+      "error": null
+    },
+    {
+      "id": "left-join-01",
+      "category": "paraphrase",
+      "expected": 5,
+      "actual": 5,
+      "latencyMs": 318,
+      "error": null
+    },
+    {
+      "id": "left-join-02",
+      "category": "paraphrase",
+      "expected": 5,
+      "actual": 5,
+      "latencyMs": 429,
+      "error": null
+    },
+    {
+      "id": "left-join-03",
+      "category": "partial",
+      "expected": 3,
+      "actual": 3,
+      "latencyMs": 349,
+      "error": null
+    },
+    {
+      "id": "left-join-04",
+      "category": "partial",
+      "expected": 4,
+      "actual": 4,
+      "latencyMs": 516,
+      "error": null
+    },
+    {
+      "id": "left-join-05",
+      "category": "factual_error",
+      "expected": 3,
+      "actual": 3,
+      "latencyMs": 460,
+      "error": null
+    },
+    {
+      "id": "left-join-06",
+      "category": "factual_error",
+      "expected": 0,
+      "actual": 0,
+      "latencyMs": 1107,
+      "error": null
+    },
+    {
+      "id": "index-01",
+      "category": "paraphrase",
+      "expected": 5,
+      "actual": 5,
+      "latencyMs": 1086,
+      "error": null
+    },
+    {
+      "id": "index-02",
+      "category": "paraphrase",
+      "expected": 5,
+      "actual": 5,
+      "latencyMs": 444,
+      "error": null
+    },
+    {
+      "id": "index-03",
+      "category": "partial",
+      "expected": 3,
+      "actual": 3,
+      "latencyMs": 1122,
+      "error": null
+    },
+    {
+      "id": "index-04",
+      "category": "partial",
+      "expected": 1,
+      "actual": 1,
+      "latencyMs": 720,
+      "error": null
+    },
+    {
+      "id": "index-05",
+      "category": "factual_error",
+      "expected": 3,
+      "actual": 3,
+      "latencyMs": 630,
+      "error": null
+    },
+    {
+      "id": "index-06",
+      "category": "factual_error",
+      "expected": 0,
+      "actual": 0,
+      "latencyMs": 759,
+      "error": null
+    },
+    {
+      "id": "atomicity-01",
+      "category": "paraphrase",
+      "expected": 5,
+      "actual": 5,
+      "latencyMs": 318,
+      "error": null
+    },
+    {
+      "id": "atomicity-02",
+      "category": "paraphrase",
+      "expected": 5,
+      "actual": 5,
+      "latencyMs": 2065,
+      "error": null
+    },
+    {
+      "id": "atomicity-03",
+      "category": "partial",
+      "expected": 3,
+      "actual": 3,
+      "latencyMs": 872,
+      "error": null
+    },
+    {
+      "id": "atomicity-04",
+      "category": "partial",
+      "expected": 2,
+      "actual": 2,
+      "latencyMs": 430,
+      "error": null
+    },
+    {
+      "id": "atomicity-05",
+      "category": "factual_error",
+      "expected": 1,
+      "actual": 1,
+      "latencyMs": 1273,
+      "error": null
+    },
+    {
+      "id": "atomicity-06",
+      "category": "factual_error",
+      "expected": 0,
+      "actual": 0,
+      "latencyMs": 452,
+      "error": null
+    },
+    {
+      "id": "bfs-01",
+      "category": "paraphrase",
+      "expected": 5,
+      "actual": 5,
+      "latencyMs": 357,
+      "error": null
+    },
+    {
+      "id": "bfs-02",
+      "category": "paraphrase",
+      "expected": 5,
+      "actual": 5,
+      "latencyMs": 460,
+      "error": null
+    },
+    {
+      "id": "bfs-03",
+      "category": "partial",
+      "expected": 3,
+      "actual": 3,
+      "latencyMs": 919,
+      "error": null
+    },
+    {
+      "id": "bfs-04",
+      "category": "partial",
+      "expected": 1,
+      "actual": 1,
+      "latencyMs": 436,
+      "error": null
+    },
+    {
+      "id": "bfs-05",
+      "category": "factual_error",
+      "expected": 2,
+      "actual": 2,
+      "latencyMs": 466,
+      "error": null
+    },
+    {
+      "id": "bfs-06",
+      "category": "factual_error",
+      "expected": 0,
+      "actual": 0,
+      "latencyMs": 659,
+      "error": null
+    },
+    {
+      "id": "stable-sort-01",
+      "category": "paraphrase",
+      "expected": 5,
+      "actual": 5,
+      "latencyMs": 505,
+      "error": null
+    },
+    {
+      "id": "stable-sort-02",
+      "category": "paraphrase",
+      "expected": 5,
+      "actual": 5,
+      "latencyMs": 342,
+      "error": null
+    },
+    {
+      "id": "stable-sort-03",
+      "category": "partial",
+      "expected": 2,
+      "actual": 2,
+      "latencyMs": 354,
+      "error": null
+    },
+    {
+      "id": "stable-sort-04",
+      "category": "partial",
+      "expected": 3,
+      "actual": 3,
+      "latencyMs": 740,
+      "error": null
+    },
+    {
+      "id": "stable-sort-05",
+      "category": "factual_error",
+      "expected": 2,
+      "actual": 2,
+      "latencyMs": 467,
+      "error": null
+    },
+    {
+      "id": "stable-sort-06",
+      "category": "factual_error",
+      "expected": 0,
+      "actual": 0,
+      "latencyMs": 485,
+      "error": null
+    }
+  ]
+}
