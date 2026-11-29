@@ -13,7 +13,7 @@ from app.miniapp.errors import ApiError
 from app.queue import claim_job
 from app.telegram.__main__ import main as register_webhook
 from app.telegram.api import TelegramError
-from app.telegram.delivery import open_assignment
+from app.telegram.delivery import open_assignment, scheduled_message
 from app.telegram.jobs import handle_update_job
 from app.telegram.membership import reconcile_memberships
 from app.telegram.onboarding import issue_start_url
@@ -129,6 +129,48 @@ class TelegramMembershipTests(unittest.TestCase):
             "chat": {"id": STUDENT, "type": "private"}, "from": {"id": STUDENT},
             "text": f"/start {token}",
         }})
+
+    def test_chat_migration_preserves_course_and_redirects_existing_publication(self):
+        old_id = -9000012011
+        self.db.execute("UPDATE study_groups SET telegram_chat_id = %s WHERE id = %s", (old_id, self.group))
+        assignment = self.assignment()
+        issued = self.db.execute("SELECT course_id, day, ticket_id FROM assignments WHERE id = %s",
+                                 (assignment,)).fetchone()
+        group_day = self.db.execute("""
+            INSERT INTO group_days (course_id, day, ticket_id, state)
+            VALUES (%s, %s, %s, 'open') RETURNING id
+        """, (issued["course_id"], issued["day"], issued["ticket_id"])).fetchone()["id"]
+        payload = {"courseId": str(issued["course_id"]), "groupDayId": str(group_day),
+                   "day": issued["day"].isoformat(), "chatId": old_id,
+                   "expiresAt": (self.now + timedelta(hours=1)).isoformat()}
+
+        self.update({"message": {"chat": {"id": old_id, "type": "group"}, "migrate_to_chat_id": GROUP}})
+        self.update({"message": {"chat": {"id": GROUP, "type": "supergroup"}, "migrate_from_chat_id": old_id}})
+
+        binding = self.db.execute("SELECT id FROM study_groups WHERE telegram_chat_id = %s", (GROUP,)).fetchone()
+        self.assertEqual(binding["id"], self.group)
+        self.assertEqual(require_member(self.db, self.user, self.group)["id"], self.member)
+        with self.db.cursor() as cursor:
+            self.assertEqual(open_assignment(cursor, assignment)["course_id"], issued["course_id"])
+            message = scheduled_message(cursor, "deliver_morning", payload, "example_bot")
+        self.assertEqual(message.payload["chat_id"], GROUP)
+
+    def test_chat_migration_from_supergroup_update_alone(self):
+        old_id = -9000012011
+        self.db.execute("UPDATE study_groups SET telegram_chat_id = %s WHERE id = %s", (old_id, self.group))
+        self.update({"message": {"chat": {"id": GROUP, "type": "supergroup"}, "migrate_from_chat_id": old_id}})
+        self.assertEqual(self.db.execute("SELECT telegram_chat_id FROM study_groups WHERE id = %s",
+                                         (self.group,)).fetchone()["telegram_chat_id"], GROUP)
+
+    def test_chat_migration_does_not_overwrite_an_existing_destination(self):
+        old_id = -9000012011
+        self.db.execute("INSERT INTO study_groups (telegram_chat_id, title) VALUES (%s, 'Обычная группа')",
+                        (old_id,))
+        self.update({"message": {"chat": {"id": old_id, "type": "group"}, "migrate_to_chat_id": GROUP}})
+        self.assertEqual(self.db.execute("SELECT telegram_chat_id FROM study_groups WHERE id = %s",
+                                         (self.group,)).fetchone()["telegram_chat_id"], GROUP)
+        self.assertIsNotNone(self.db.execute("SELECT id FROM study_groups WHERE telegram_chat_id = %s",
+                                            (old_id,)).fetchone())
 
     def test_removed_member_cannot_open_or_answer_an_existing_ticket(self):
         assignment = self.assignment()

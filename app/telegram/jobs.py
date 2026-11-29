@@ -10,6 +10,7 @@ from app.queue import Job
 from app.telegram.api import BotAPI, TelegramError
 from app.telegram.delivery import ready_delivery
 from app.telegram.membership import parse_membership_change, record_membership
+from app.telegram.migration import migrate_chat, parse_chat_migration
 from app.telegram.onboarding import apply_action, parse_command, prepare_action, reply
 from app.telegram.rate_limit import block_chat, pause_sends, reachable_chat, reserve_send, restore_chat
 from app.telegram.study import handle_study_event, prompt_receipt_pending, show_today, study_event
@@ -64,9 +65,11 @@ def handle_update_job(connection: Connection, job: Job, bot: BotAPI) -> str:
             SELECT payload, received_at FROM telegram_updates WHERE update_id = %s AND state = 'received'
         """, (update_id,)).fetchone() if type(update_id) is int else None
 
-    command = parse_command(update["payload"]) if update else None
-    event = study_event(update["payload"]) if update and command is None and isinstance(update["payload"], dict) else None
-    membership = parse_membership_change(update["payload"]) if update and command is None and event is None else None
+    payload = update["payload"] if update else None
+    migration = parse_chat_migration(payload)
+    command = parse_command(payload) if update and migration is None else None
+    event = study_event(payload) if migration is None and command is None and isinstance(payload, dict) else None
+    membership = parse_membership_change(payload) if update and migration is None and command is None and event is None else None
     action, error = None, None
     try:
         if command is not None:
@@ -93,7 +96,10 @@ def handle_update_job(connection: Connection, job: Job, bot: BotAPI) -> str:
             restore_chat(cursor, chat_id, update["received_at"])
         if error is not None and error.transient and current["tries"] < MAX_TRIES:
             return defer_job(cursor, job, error)
-        if action is not None:
+        result = {}
+        if migration is not None:
+            result = {"chatMigrated": migrate_chat(cursor, *migration)}
+        elif action is not None:
             group = apply_action(cursor, update_id, command, action)
             if group is not None:
                 show_today(cursor, update_id, command.user_id, command.chat_id, group_id=group)
@@ -115,7 +121,7 @@ def handle_update_job(connection: Connection, job: Job, bot: BotAPI) -> str:
             UPDATE telegram_updates SET state = %s, payload = NULL WHERE update_id = %s
         """, ("failed" if error is not None else "processed", update_id))
         return finish_job(cursor, job, "failed" if error is not None else "done",
-                          {"error": error.code} if error is not None else {})
+                          {"error": error.code} if error is not None else result)
 
 
 def handle_reply_job(connection: Connection, job: Job, bot: BotAPI, *, pace: bool = False) -> str:

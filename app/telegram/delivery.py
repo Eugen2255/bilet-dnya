@@ -122,9 +122,8 @@ def scheduled_message(cursor: Cursor, kind: str, payload: dict, username: str) -
             message["reply_markup"] = portion_markup(assignments)
         return Outbound(message)
 
+    # A queued group post follows its course's current chat after a Telegram migration.
     chat_id = row["telegram_chat_id"]
-    if chat_id != payload.get("chatId"):
-        return None
     if kind == "deliver_morning" and row["question"] and row["rubric_state"] == "approved" and username:
         midnight = local_time_utc(row["day"] + timedelta(days=1), time.min, ZoneInfo(row["timezone"]))
         button = issue_join_button(cursor, row["group_id"], username, midnight)
