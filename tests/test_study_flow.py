@@ -216,6 +216,14 @@ class StudyFlowTests(unittest.TestCase):
             JOIN memberships AS m ON m.group_id = c.group_id AND m.user_id = %s
             WHERE c.id = %s AND t.ordinal IN (1, 2)
         """, (self.day, STUDENT, COURSE))
+        # A ticket revoked by complaints must not keep the portion from finishing.
+        self.db.execute("""
+            INSERT INTO assignments (course_id, group_id, member_id, day, ticket_id, rubric_id, kind, state)
+            SELECT c.id, c.group_id, m.id, %s, t.id, t.approved_rubric_id, 'daily', 'revoked'
+            FROM courses AS c JOIN tickets AS t ON t.course_id = c.id
+            JOIN memberships AS m ON m.group_id = c.group_id AND m.user_id = %s
+            WHERE c.id = %s AND t.ordinal = 3
+        """, (self.day, STUDENT, COURSE))
         self.message(STUDENT_CHAT, "/today")
         first, second = [row[0]["callback_data"] for row in self.bot.messages[-1]["reply_markup"]["inline_keyboard"]]
         self.callback(STUDENT_CHAT, first)

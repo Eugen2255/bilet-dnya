@@ -12,7 +12,9 @@ from psycopg import Connection, Cursor
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from app.imports.documents import MAX_CHARS, MAX_FILE_BYTES, MAX_IMPORT_SECONDS, detect_format, read_pages
+from app.imports.documents import (
+    MAX_CHARS, MAX_FILE_BYTES, MAX_IMPORT_SECONDS, clean_pasted_text, detect_format, read_pages,
+)
 from app.imports.errors import ImportProblem
 from app.imports.questions import QUESTION_PROMPT_VERSION, draft_document_questions
 from app.queue import Job, enqueue_delivery
@@ -60,7 +62,9 @@ def create_import(
                             f"Добавьте текст либо один файл с вопросами. Лимит файлов материалов — {MAX_MATERIALS}.")
 
     mode = "text" if question_text is not None else "file"
-    first_upload = Upload("questions.txt", question_text.encode()) if question_text is not None else question_file
+    # Pasted text is not a file, so control characters are cleaned instead of failing the TXT check.
+    first_upload = (Upload("questions.txt", clean_pasted_text(question_text).encode())
+                    if question_text is not None else question_file)
     uploads = (first_upload, *materials)
     refs = []
     for index, upload in enumerate(uploads):

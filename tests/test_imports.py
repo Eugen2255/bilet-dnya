@@ -11,7 +11,7 @@ from zipfile import ZipFile
 import psycopg
 from PIL import Image, ImageDraw, ImageFont
 
-from app.imports.documents import MAX_FILE_BYTES, read_pages
+from app.imports.documents import MAX_FILE_BYTES, clean_pasted_text, detect_format, read_pages
 from app.imports.errors import ImportProblem
 from app.imports.questions import draft_document_questions, draft_questions
 from app.imports.service import IMPORT_JOB_TYPE, Upload, create_import, expire_uploads, handle_import_job, read_import
@@ -159,6 +159,11 @@ class ImportFormatTests(unittest.TestCase):
             self.extract("material.pdf", stream.getvalue())
         self.assertEqual((error.exception.code, error.exception.filename, error.exception.page),
                          ("UNREADABLE_FILE", "material.pdf", 2))
+
+    def test_pasted_control_characters_are_normalized(self):
+        text = clean_pasted_text("Что такое\x0bпервичный ключ?\nРепли\x02кация?\x07")
+        self.assertEqual(text, "Что такое\nпервичный ключ?\nРепликация?")
+        self.assertEqual(detect_format("questions.txt", text.encode()), "txt")
 
     def test_rule_based_numbering_and_grounded_model_suggestion(self):
         numbered = "Заголовок\n1. Что такое ключ?\nУточните ограничение.\n2) Что такое транзакция?"

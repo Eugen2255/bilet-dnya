@@ -37,6 +37,13 @@ def clean_text(value: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
+def clean_pasted_text(value: str) -> str:
+    """Normalize control characters that slides and PDF viewers put into copied text."""
+    # PowerPoint copies a soft line break as a vertical tab. Acrobat can mark a word hyphen with U+0002.
+    value = value.replace("\x0b", "\n")
+    return "".join(char for char in value if char in "\t\r\n\f" or not (ord(char) < 32 or ord(char) == 127))
+
+
 def detect_format(filename: str, data: bytes) -> str:
     if not data:
         raise ImportProblem("UNREADABLE_FILE", "Файл пуст.", filename=filename)

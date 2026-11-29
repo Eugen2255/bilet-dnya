@@ -93,7 +93,7 @@ Webhook сохраняет событие и ставит `telegram_update:{upda
 
 ### Telegram Mini App
 
-После настройки бота задайте `MINI_APP_URL=https://your-host.example/app/` и примените миграцию `006_miniapp` через `db/migrate.sql`. Прокси должен направлять `/app/`, `/v1/` и `/telegram/webhook` в сервис API на одном HTTPS-хосте. API проверяет данные входа Telegram с помощью `TELEGRAM_BOT_TOKEN`. При заданном `TELEGRAM_BOT_USERNAME` воркер использует его для формирования ссылок. [Telegram Mini Apps](https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app)
+После настройки бота задайте `MINI_APP_URL=https://your-host.example/app/` и примените миграцию `006_miniapp` через `db/migrate.sql`. Прокси должен направлять `/app/`, `/v1/` и `/telegram/webhook` в сервис API на одном HTTPS-хосте. API проверяет данные входа Telegram с помощью `TELEGRAM_BOT_TOKEN`. `TELEGRAM_BOT_USERNAME` использует API для ссылок-приглашений преподавателя. Без него API запрашивает имя через `getMe`. Воркер всегда получает имя бота через `getMe` для кнопок «Ответить» и подтверждения привязки. [Telegram Mini Apps](https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app)
 
 Миграция `012_web_rate_limits` применяется через тот же `db/migrate.sql` и добавляет счётчики в PostgreSQL. По умолчанию для каждого пользователя действуют два лимита на 60 секунд, 120 авторизованных запросов и 10 входов с подтверждённой подписью Telegram. При превышении API отвечает `429 RATE_LIMITED`. В заголовке `Retry-After` и поле `error.retryAfter` указано, через сколько секунд можно повторить запрос.
 

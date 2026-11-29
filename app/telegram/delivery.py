@@ -229,9 +229,11 @@ def grade_navigation(cursor: Cursor, row: dict, attempt_id: UUID) -> tuple[bool,
         return False, {"inline_keyboard": [[
             {"text": "Следующий билет", "callback_data": f"ticket:{next_ticket['id']}"}
         ]]}
-    if portion and all(ticket["attempt_id"] is not None for ticket in portion):
+    # No answerable ticket is left. Tickets revoked by complaints wait for review and do not block completion.
+    answered = [ticket for ticket in portion if ticket["attempt_id"] is not None]
+    if answered:
         # Attach completion once, including when /today recovers several grades.
-        latest = max(portion, key=lambda ticket: (ticket["submitted_at"], ticket["attempt_id"]))
+        latest = max(answered, key=lambda ticket: (ticket["submitted_at"], ticket["attempt_id"]))
         if latest["attempt_id"] == attempt_id:
             return True, mini_app_button(course_id=course_id)
     return False, None
