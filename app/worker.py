@@ -1,7 +1,6 @@
 import logging
 import os
 import signal
-import sqlite3
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -11,8 +10,8 @@ from time import monotonic
 
 import psycopg
 from dotenv import load_dotenv
+from psycopg.types.json import Jsonb
 
-from app.ai.client import ChatClient
 from app.ai.digest import DIGEST_JOB_TYPE, handle_digest_note_job
 from app.ai.grading import Grader
 from app.ai.jobs import handle_appeal_job, handle_grade_job
@@ -34,6 +33,7 @@ from app.telegram.rate_limit import GLOBAL_INTERVAL
 
 
 logger = logging.getLogger(__name__)
+RECONNECT_ERRORS = (psycopg.OperationalError, psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn)
 MODEL_CONCURRENCY = settings.worker.model_concurrency
 PREPARATION_TYPES = (IMPORT_JOB_TYPE, INDEX_JOB_TYPE, RUBRIC_JOB_TYPE, REGENERATE_JOB_TYPE)
 
@@ -85,7 +85,7 @@ def process_preparation(database_url: str, job: Job, storage: Path, grader: Grad
                     if job.type in (RUBRIC_JOB_TYPE, REGENERATE_JOB_TYPE):
                         return grader.primary.complete(messages, temperature=settings.model.rubric_temperature,
                                                        max_tokens=settings.model.rubric_max_tokens)
-                    return grader.primary.complete(messages)
+                    return grader.primary.complete(messages, max_tokens=settings.model.import_max_tokens)
 
             suggest = complete
         if job.type == RUBRIC_JOB_TYPE:
@@ -101,11 +101,40 @@ def check_task(future: Future, name: str) -> None:
         logger.error("%s handler failed (%s). Lease will expire.", name, type(error).__name__)
 
 
+def run_step(name: str, step, *args, **kwargs) -> bool:
+    """Run one main-loop step. Connection and migration errors still reach the reconnect handler."""
+    try:
+        step(*args, **kwargs)
+    except RECONNECT_ERRORS:
+        raise
+    except Exception as error:
+        # A data problem in one step must not stop grading and delivery for every group.
+        logger.error("%s failed (%s)", name, type(error).__name__)
+        return False
+    return True
+
+
+def maintain(connection, uploads: Path) -> None:
+    erased = reapply_deletions(connection, ledger_path())
+    summary = purge_expired(connection, uploads)
+    trim_ledger(ledger_path())
+    logger.info("Maintenance erased=%d scrubbed_answers=%d removed_courses=%d", erased,
+                summary["scrubbed_answers"], summary["removed_courses"])
+
+
+def fail_schedule_job(connection, job: Job) -> None:
+    # Without this, the expired lease would replay the same failure every 30 seconds.
+    connection.execute("""
+        UPDATE jobs SET state = 'failed', lease_until = NULL, result = %s
+        WHERE id = %s AND state = 'running' AND lease_until = %s
+    """, (Jsonb({"error": "SCHEDULE_JOB_FAILED"}), job.id, job.lease_until))
+
+
 def run(
     database_url: str, grader: Grader | None, stop: Event, bot: BotAPI | None = None, *, reviewer: Grader | None = None,
 ) -> None:
     if reviewer is None and grader is not None:
-        reviewer = Grader(grader.primary)
+        reviewer = Grader(grader.primary, grader.fallback)
     graders = {kind: model for kind, model in (("grade", grader), ("appeal", reviewer)) if model is not None}
     pending = set()
     telegram_pending: dict[tuple[str, ...], Future] = {}
@@ -136,28 +165,22 @@ def run(
 
                         now = monotonic()
                         if now >= schedule_at:
-                            schedule_courses(connection, datetime.now(timezone.utc))
+                            run_step("Scheduling", schedule_courses, connection, datetime.now(timezone.utc))
                             schedule_at = now + settings.worker.schedule_interval_seconds
                         if now >= maintenance_at:
-                            try:
-                                erased = reapply_deletions(connection, ledger_path())
-                                summary = purge_expired(connection, uploads)
-                                trim_ledger(ledger_path())
-                                logger.info("Maintenance erased=%d scrubbed_answers=%d removed_courses=%d", erased,
-                                            summary["scrubbed_answers"], summary["removed_courses"])
-                                maintenance_at = now + settings.worker.maintenance_interval_seconds
-                            except (sqlite3.Error, OSError) as exc:
-                                logger.warning("Maintenance failed (%s)", type(exc).__name__)
-                                maintenance_at = now + 60
+                            maintained = run_step("Maintenance", maintain, connection, uploads)
+                            maintenance_at = now + (settings.worker.maintenance_interval_seconds if maintained else 60)
                         if monotonic() >= cleanup_at:
-                            expire_uploads(connection, uploads)
+                            run_step("Upload cleanup", expire_uploads, connection, uploads)
                             cleanup_at = monotonic() + settings.worker.cleanup_interval_seconds
                         # Keep timetable jobs responsive while model calls run in the pool.
                         for _ in range(20):
                             job = claim_job(connection, SCHEDULE_TYPES, 30)
                             if job is None:
                                 break
-                            handle_schedule_job(connection, job, datetime.now(timezone.utc), digest_model=grader is not None)
+                            if not run_step("Schedule job", handle_schedule_job, connection, job,
+                                            datetime.now(timezone.utc), digest_model=grader is not None):
+                                fail_schedule_job(connection, job)
 
                         if graders:
                             while len(pending) < MODEL_CONCURRENCY:
@@ -183,7 +206,7 @@ def run(
                                     )
                         stop.wait(settings.worker.active_poll_seconds if telegram_pending or pending
                                   else settings.worker.idle_poll_seconds)
-            except (psycopg.OperationalError, psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn) as exc:
+            except RECONNECT_ERRORS as exc:
                 logger.warning("Database or worker migration unavailable (%s)", type(exc).__name__)
                 if monotonic() >= cleanup_at:
                     discard_old_upload_directories(uploads)
@@ -202,7 +225,9 @@ def main() -> None:
         try:
             grader = Grader.from_env()
             if review_model := os.getenv("MODEL_REVIEW_ID", "").strip():
-                reviewer = Grader(replace(ChatClient.from_env(), model=review_model))
+                reviewer = Grader(replace(grader.primary, model=review_model), grader.fallback)
+            else:
+                logger.warning("MODEL_REVIEW_ID is unset. Appeals repeat the primary grading request.")
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
     else:

@@ -260,7 +260,7 @@ function progressView(dashboard: Dashboard, role: Role): HTMLElement {
         grid.append(card);
     }
     elements.append(panel(role === "student" ? "Карта билетов" : "Слабые билеты",
-        grid.childElementCount ? grid : make("p", "muted", role === "student" ? "Билеты появятся после настройки курса." : "Сегодня слабых билетов пока нет.")));
+        grid.childElementCount ? grid : make("p", "muted", role === "student" ? "Билеты появятся после настройки курса." : "Слабых билетов пока нет.")));
     return elements;
 }
 

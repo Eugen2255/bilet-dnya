@@ -129,7 +129,8 @@ def handle_schedule_job(connection: Connection, job: Job, now: datetime, *, dige
             FROM courses AS course JOIN study_groups ON study_groups.id = course.group_id
             WHERE course.id = %s FOR NO KEY UPDATE OF course
         """, (course_id,)).fetchone()
-        allowed_states = ("active", "closed") if job.type == "digest" else ("active",)
+        # A paused or closed course still records the day's snapshot. Only an active course publishes it.
+        allowed_states = ("active", "paused", "closed") if job.type == "digest" else ("active",)
         if course is None or course["state"] not in allowed_states:
             return finish_schedule(cursor, job, {"skipped": "course_unavailable"})
 
@@ -244,7 +245,7 @@ def save_digest(
     """, (course["id"], day, Jsonb(summary))).fetchone()
     if row is None:
         return {"skipped": "already_summarized"}
-    if course["state"] == "active":
+    if course["state"] in ("active", "paused"):
         for ticket in summary["weakTickets"]:
             start_repeat(cursor, course, UUID(ticket["id"]), day)
     if expires is not None:

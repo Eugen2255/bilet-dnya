@@ -100,6 +100,13 @@ class PracticeIntegrationTests(unittest.TestCase):
                 self.assertEqual((late_map["tickets"][0]["passes"], late_map["tickets"][0]["lastScore"]), (1, 5))
                 self.assertNotIn("group", late_map)
                 self.assertIsNone(read_dashboard(cursor, COURSE, UUID(int=0), cutoff))
+                organizer = cursor.execute("""
+                    SELECT id FROM memberships WHERE group_id = %s AND role = 'organizer' AND state = 'active'
+                """, (course["group_id"],)).fetchone()["id"]
+                # On a later date the editor still sees the weak ticket from each student's latest answer.
+                later = read_dashboard(cursor, COURSE, organizer, cutoff + timedelta(days=3))
+                self.assertEqual(later["group"]["responded"], 0)
+                self.assertEqual(later["group"]["weakTickets"], [{"id": str(common), "count": 4, "mean": 2.75}])
                 previous = cursor.execute("SELECT summary FROM group_days WHERE course_id = %s AND day = %s",
                                           (COURSE, FRIDAY)).fetchone()["summary"]
                 self.assertEqual(previous, summary)

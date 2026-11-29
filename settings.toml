@@ -21,6 +21,8 @@ grading_temperature = 0.0
 grading_max_tokens = 500
 rubric_temperature = 0.2
 rubric_max_tokens = 1000
+# The question import prompt echoes up to 4000 characters of the list as JSON.
+import_max_tokens = 2000
 retry_delays_seconds = [15, 60]
 
 [telegram]

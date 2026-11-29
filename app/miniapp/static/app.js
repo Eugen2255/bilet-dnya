@@ -224,7 +224,7 @@ function progressView(dashboard, role) {
             card.append(action("Посмотреть разбор", () => attemptDetails(attempt), "text-button"));
         grid.append(card);
     }
-    elements.append(panel(role === "student" ? "Карта билетов" : "Слабые билеты", grid.childElementCount ? grid : make("p", "muted", role === "student" ? "Билеты появятся после настройки курса." : "Сегодня слабых билетов пока нет.")));
+    elements.append(panel(role === "student" ? "Карта билетов" : "Слабые билеты", grid.childElementCount ? grid : make("p", "muted", role === "student" ? "Билеты появятся после настройки курса." : "Слабых билетов пока нет.")));
     return elements;
 }
 function scheduleForm(course) {

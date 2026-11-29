@@ -37,6 +37,7 @@ class ModelSettings(Section):
     grading_max_tokens: int = Field(gt=0, le=4096)
     rubric_temperature: float = Field(ge=0, le=2)
     rubric_max_tokens: int = Field(gt=0, le=4096)
+    import_max_tokens: int = Field(gt=0, le=4096)
     retry_delays_seconds: Annotated[tuple[PositiveInt, ...], Field(strict=False, max_length=5)]
 
 

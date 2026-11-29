@@ -20,6 +20,22 @@ def day_grades(cursor: Cursor, course_id: UUID, day: date, cutoff: datetime) -> 
     """, (cutoff, course_id, day, cutoff)).fetchall()
 
 
+def latest_grades(cursor: Cursor, course_id: UUID, last_day: date, cutoff: datetime) -> list[dict]:
+    """Each active student's most recent graded answer per ticket over the whole course."""
+    return cursor.execute("""
+        SELECT DISTINCT ON (a.member_id, a.ticket_id)
+            a.member_id, a.ticket_id, t.question, COALESCE(review.result, p.result) AS result,
+            r.id AS rubric_id, r.points
+        FROM assignments AS a JOIN memberships AS m ON m.id = a.member_id
+        JOIN attempts AS p ON p.assignment_id = a.id
+        LEFT JOIN appeals AS review ON review.attempt_id = p.id AND review.reviewed_at <= %s
+        JOIN tickets AS t ON t.id = a.ticket_id JOIN rubrics AS r ON r.id = a.rubric_id
+        WHERE a.course_id = %s AND a.day <= %s AND m.role = 'student' AND m.state = 'active'
+            AND p.status = 'graded' AND p.graded_at <= %s AND p.result IS NOT NULL
+        ORDER BY a.member_id, a.ticket_id, a.day DESC, p.graded_at DESC, p.id DESC
+    """, (cutoff, course_id, last_day, cutoff)).fetchall()
+
+
 def group_stats(grades: list[dict]) -> tuple[list[dict], list[dict]]:
     tickets = defaultdict(list)
     for row in grades:
@@ -152,7 +168,8 @@ def read_dashboard(
         })
     if course["role"] in {"organizer", "teacher"}:
         current = day_grades(cursor, course_id, today, as_of)
-        weak, _ = group_stats(current)
+        # Weak tickets use each student's latest result, so editors see gaps accumulated across the course.
+        weak, _ = group_stats(latest_grades(cursor, course_id, today, as_of))
         result["group"] = {
             "active": active_students(cursor, course["group_id"]),
             "responded": len({row["member_id"] for row in current}),

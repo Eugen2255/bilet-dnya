@@ -10,6 +10,7 @@ from psycopg.rows import dict_row
 from app.miniapp.courses import save_schedule, set_paused
 from app.queue import claim_job
 from app.schedule import handle_schedule_job, local_time_utc, schedule_courses
+from app.worker import run_step
 
 
 COURSE = UUID("40000000-0000-4000-8000-000000000001")
@@ -32,6 +33,22 @@ class ScheduleTimeTests(unittest.TestCase):
             local_time_utc(date(2026, 11, 1), time(1, 30), zone),
             datetime(2026, 11, 1, 5, 30, tzinfo=timezone.utc),
         )
+
+
+class MainLoopStepTests(unittest.TestCase):
+    def test_step_failure_is_contained_and_reconnect_errors_propagate(self):
+        def broken():
+            raise psycopg.errors.CheckViolation("bad row")
+
+        def offline():
+            raise psycopg.OperationalError("offline")
+
+        with self.assertLogs("app.worker", level="ERROR") as logs:
+            self.assertFalse(run_step("Scheduling", broken))
+        self.assertIn("Scheduling failed (CheckViolation)", logs.output[0])
+        with self.assertRaises(psycopg.OperationalError):
+            run_step("Scheduling", offline)
+        self.assertTrue(run_step("Scheduling", lambda: None))
 
 
 @unittest.skipUnless(os.getenv("BILET_TEST_DATABASE_URL"), "Requires a seeded test PostgreSQL")
@@ -94,6 +111,22 @@ class WorkerTests(unittest.TestCase):
                     AND payload->>'day' = %s
             """, (str(COURSE), DAY.isoformat())).fetchall()
             self.assertEqual(len(deliveries), 1)
+
+    def test_digest_while_paused_saves_snapshot_without_publication(self):
+        with self.db.transaction(force_rollback=True):
+            schedule_courses(self.db, MORNING - timedelta(minutes=1))
+            self.assertEqual(set_paused(self.db, ORGANIZER, COURSE, True), {"status": "paused"})
+            digest_id = self.make_due("digest")
+            job = claim_job(self.db, ("digest",), 30)
+            self.assertEqual(job.id, digest_id)
+            self.assertEqual(handle_schedule_job(self.db, job, EVENING + timedelta(minutes=5)), "done")
+            summary = self.db.execute("""
+                SELECT summary FROM group_days WHERE course_id = %s AND day = %s
+            """, (COURSE, DAY)).fetchone()["summary"]
+            self.assertEqual((summary["responded"], summary["meanScore"]), (0, None))
+            self.assertIsNone(self.db.execute("""
+                SELECT 1 FROM jobs WHERE type = 'deliver_digest' AND payload->>'courseId' = %s
+            """, (str(COURSE),)).fetchone())
 
     def test_daily_run_leases_delivery_and_cutoff(self):
         extra_user = self.db.execute("""

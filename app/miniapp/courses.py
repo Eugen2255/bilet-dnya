@@ -13,6 +13,7 @@ from app.schedule import close_expired_course, day_window, local_time_utc
 
 EDITOR_ROLES = ("organizer", "teacher")
 ORGANIZER = ("organizer",)
+INVALID_TIMEZONE = "Укажите часовой пояс IANA, например Asia/Novosibirsk."
 FIELDS = {
     "examDate": "exam_date", "timezone": "timezone", "morningAt": "morning_at",
     "eveningAt": "evening_at", "weekdays": "weekdays",
@@ -101,6 +102,11 @@ def save_schedule(db: Connection, user_id: UUID, course_id: UUID, changes: dict)
                 raise ApiError("INVALID_INPUT", "Укажите значение для каждого изменяемого поля.")
             course[FIELDS[key]] = time.fromisoformat(value) if key in {"morningAt", "eveningAt"} else value
         validate_schedule(course)
+        # Scheduling SQL converts with AT TIME ZONE, so PostgreSQL must know the zone as well as Python.
+        if "timezone" in changes and not db.execute("""
+            SELECT EXISTS (SELECT FROM pg_timezone_names WHERE name = %s) AS known
+        """, (course["timezone"],)).fetchone()["known"]:
+            raise ApiError("INVALID_INPUT", INVALID_TIMEZONE)
         return as_course(db.execute("""
             UPDATE courses SET exam_date = %s, timezone = %s, morning_at = %s, evening_at = %s, weekdays = %s
             WHERE id = %s RETURNING *
@@ -114,7 +120,7 @@ def validate_schedule(course: dict, *, complete: bool = False) -> ZoneInfo:
     try:
         zone = ZoneInfo(course["timezone"] if course["timezone"] is not None else "UTC")
     except (ValueError, ZoneInfoNotFoundError):
-        raise ApiError("INVALID_INPUT", "Укажите часовой пояс IANA, например Asia/Novosibirsk.") from None
+        raise ApiError("INVALID_INPUT", INVALID_TIMEZONE) from None
     exam = course["exam_date"]
     if exam is not None and exam <= datetime.now(zone).date():
         raise ApiError("INVALID_INPUT", "Дата экзамена должна быть в будущем.")
