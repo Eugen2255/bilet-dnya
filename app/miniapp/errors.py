@@ -17,12 +17,14 @@ class ApiError(Exception):
 
 
 def error_response(error: ApiError) -> JSONResponse:
+    retry_after = error.details.get("retryAfter")
+    headers = {"Retry-After": str(retry_after)} if error.status == 429 and retry_after is not None else None
     return JSONResponse({
         "error": {
             "code": error.code, "message": str(error), "requestId": str(uuid4()),
-            "retryable": error.status >= 500, **error.details,
+            "retryable": error.status == 429 or error.status >= 500, **error.details,
         },
-    }, status_code=error.status)
+    }, status_code=error.status, headers=headers)
 
 
 async def api_error_handler(_request: Request, error: ApiError) -> JSONResponse:

@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up Bilet dnya PostgreSQL
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/bilet-dnya
+Environment=COMPOSE_PROJECT_NAME=bilet-dnya
+UMask=0077
+ExecStart=/usr/bin/flock -w 60 /run/lock/bilet-backup.lock /bin/sh deploy/backup.sh

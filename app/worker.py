@@ -26,6 +26,7 @@ from app.rubrics.generation import handle_index_job, handle_rubric_job
 from app.rubrics.retry import REGENERATE_JOB_TYPE, handle_regenerate_job
 from app.rubrics.service import INDEX_JOB_TYPE, RUBRIC_JOB_TYPE
 from app.schedule import SCHEDULE_TYPES, handle_schedule_job, schedule_courses
+from app.settings import settings
 from app.telegram.api import BotAPI
 from app.telegram.dispatch import INBOUND_TYPES, TELEGRAM_LANES, claim_telegram_job
 from app.telegram.jobs import handle_reply_job, handle_update_job
@@ -33,7 +34,7 @@ from app.telegram.rate_limit import GLOBAL_INTERVAL
 
 
 logger = logging.getLogger(__name__)
-MODEL_CONCURRENCY = 2
+MODEL_CONCURRENCY = settings.worker.model_concurrency
 PREPARATION_TYPES = (IMPORT_JOB_TYPE, INDEX_JOB_TYPE, RUBRIC_JOB_TYPE, REGENERATE_JOB_TYPE)
 
 
@@ -82,7 +83,8 @@ def process_preparation(database_url: str, job: Job, storage: Path, grader: Grad
             def complete(messages):
                 with slots:
                     if job.type in (RUBRIC_JOB_TYPE, REGENERATE_JOB_TYPE):
-                        return grader.primary.complete(messages, temperature=0.2, max_tokens=1000)
+                        return grader.primary.complete(messages, temperature=settings.model.rubric_temperature,
+                                                       max_tokens=settings.model.rubric_max_tokens)
                     return grader.primary.complete(messages)
 
             suggest = complete
@@ -135,7 +137,7 @@ def run(
                         now = monotonic()
                         if now >= schedule_at:
                             schedule_courses(connection, datetime.now(timezone.utc))
-                            schedule_at = now + 1
+                            schedule_at = now + settings.worker.schedule_interval_seconds
                         if now >= maintenance_at:
                             try:
                                 erased = reapply_deletions(connection, ledger_path())
@@ -143,13 +145,13 @@ def run(
                                 trim_ledger(ledger_path())
                                 logger.info("Maintenance erased=%d scrubbed_answers=%d removed_courses=%d", erased,
                                             summary["scrubbed_answers"], summary["removed_courses"])
-                                maintenance_at = now + 3600
+                                maintenance_at = now + settings.worker.maintenance_interval_seconds
                             except (sqlite3.Error, OSError) as exc:
                                 logger.warning("Maintenance failed (%s)", type(exc).__name__)
                                 maintenance_at = now + 60
                         if monotonic() >= cleanup_at:
                             expire_uploads(connection, uploads)
-                            cleanup_at = monotonic() + 60
+                            cleanup_at = monotonic() + settings.worker.cleanup_interval_seconds
                         # Keep timetable jobs responsive while model calls run in the pool.
                         for _ in range(20):
                             job = claim_job(connection, SCHEDULE_TYPES, 30)
@@ -163,7 +165,7 @@ def run(
                                 if job is None:
                                     break
                                 pending.add(pool.submit(process_grade, database_url, job, graders[job.type], slots))
-                        if import_pending is None and not pending:
+                        if import_pending is None and (not pending or not settings.worker.prioritize_grading):
                             job = (claim_job(connection, (DIGEST_JOB_TYPE,), 30)
                                    or claim_job(connection, PREPARATION_TYPES, IMPORT_LEASE_SECONDS))
                             if job is not None:
@@ -179,13 +181,14 @@ def run(
                                     telegram_pending[lane] = telegram_pool.submit(
                                         process_telegram, database_url, job, bot, stop, lane,
                                     )
-                        stop.wait(0.05 if telegram_pending or pending else 0.25)
+                        stop.wait(settings.worker.active_poll_seconds if telegram_pending or pending
+                                  else settings.worker.idle_poll_seconds)
             except (psycopg.OperationalError, psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn) as exc:
                 logger.warning("Database or worker migration unavailable (%s)", type(exc).__name__)
                 if monotonic() >= cleanup_at:
                     discard_old_upload_directories(uploads)
-                    cleanup_at = monotonic() + 60
-                stop.wait(5)
+                    cleanup_at = monotonic() + settings.worker.cleanup_interval_seconds
+                stop.wait(settings.worker.reconnect_interval_seconds)
 
 
 def main() -> None:

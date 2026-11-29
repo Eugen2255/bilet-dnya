@@ -20,14 +20,15 @@ RUBRIC_JOB_TYPE = "generate_rubric"
 
 def confirmed_questions(value: object) -> list[dict]:
     if not isinstance(value, list) or not 1 <= len(value) <= MAX_QUESTIONS:
-        raise ImportProblem("INVALID_INPUT", "Подтвердите от одного до 60 вопросов.")
+        raise ImportProblem("INVALID_INPUT", f"Подтвердите от одного до {MAX_QUESTIONS} вопросов.")
     by_ordinal = {}
     for item in value:
         if not isinstance(item, dict) or type(item.get("ordinal")) is not int or not isinstance(item.get("text"), str):
             raise ImportProblem("INVALID_INPUT", "Укажите номер и текст каждого вопроса.")
         ordinal, text = item["ordinal"], " ".join(clean_text(item["text"]).split())
         if ordinal in by_ordinal or not 1 <= ordinal <= len(value) or not 1 <= len(text) <= MAX_QUESTION_CHARS:
-            raise ImportProblem("INVALID_INPUT", "Проверьте подряд идущие номера и формулировки до 500 знаков.")
+            raise ImportProblem("INVALID_INPUT",
+                                f"Проверьте подряд идущие номера и формулировки до {MAX_QUESTION_CHARS} знаков.")
         by_ordinal[ordinal] = text
     return [{"ordinal": ordinal, "text": text} for ordinal, text in sorted(by_ordinal.items())]
 
@@ -63,7 +64,7 @@ def add_question(
                 FROM tickets WHERE course_id = %s
             """, (course_id,)).fetchone()
             if existing["total"] >= MAX_QUESTIONS:
-                raise ImportProblem("STATE_CONFLICT", "В курсе уже 60 билетов.")
+                raise ImportProblem("STATE_CONFLICT", f"В курсе достигнут лимит в {MAX_QUESTIONS} билетов.")
             ordinal = existing["last"] + 1
             created = cursor.execute("""
                 INSERT INTO imports (course_id, group_id, member_id, idempotency_key, request_hash,

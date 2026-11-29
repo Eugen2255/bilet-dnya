@@ -55,7 +55,17 @@ stack exec -T worker python -m app.operations metrics
 
 ## Резервное копирование
 
-На VPS запускайте `sh deploy/backup.sh` ежедневно. Команда сохраняет PostgreSQL в `data/backups/bilet-<UTC>.backup/db.dump` и записывает ID моделей в `settings.json`. Для отдельного диска задайте `BILET_BACKUP_DIR`. `sh deploy/backup.sh --prune` удаляет файлы копий по достижении 7 дней. Запланируйте её ежечасно через cron или таймер VPS. [PostgreSQL pg_dump](https://www.postgresql.org/docs/17/app-pgdump.html)
+На VPS с проектом в `/opt/bilet-dnya` установите таймеры systemd. Копия создаётся ежедневно в 03:00 по Новосибирску. Ежечасная очистка удаляет копии старше 7 дней. Для другой директории поправьте `WorkingDirectory` в обоих сервисах. [PostgreSQL pg_dump](https://www.postgresql.org/docs/17/app-pgdump.html)
+
+```sh
+sudo install -m 0644 deploy/systemd/bilet-backup* /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now bilet-backup.timer bilet-backup-prune.timer
+sudo systemctl start bilet-backup.service
+systemctl list-timers 'bilet-backup*'
+```
+
+Сервис сохраняет дамп PostgreSQL в `data/backups/bilet-<UTC>.backup/db.dump` и записывает ID моделей в `settings.json`. Для отдельного диска добавьте `BILET_BACKUP_DIR` в окружение обоих сервисов. При настройке вручную запланируйте `sh deploy/backup.sh` ежедневно и `sh deploy/backup.sh --prune` ежечасно.
 
 Том `privacy_ledger` хранится отдельно от PostgreSQL. Для восстановления на другом сервере сохраните актуальную SQLite-копию журнала в защищённом хранилище отдельно от дампа. SQLite создаёт согласованную копию во время работы по следующей команде. Ограничьте доступ к журналу и дампу владельцем стенда.
 

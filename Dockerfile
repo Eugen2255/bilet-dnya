@@ -15,6 +15,7 @@ COPY requirements-web.txt ./
 RUN pip install --no-cache-dir -r requirements-web.txt \
     && install -d -m 0700 -o bilet -g bilet /srv/bilet/privacy
 
+COPY settings.toml ./
 COPY app ./app
 USER bilet
 

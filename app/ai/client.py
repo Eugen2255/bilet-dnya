@@ -9,6 +9,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from app.settings import settings
+
 
 class ModelError(Exception):
     def __init__(self, code: str, *, retry_after: int | None = None, retryable: bool = True):
@@ -42,7 +44,7 @@ class ChatClient:
     url: str
     model: str
     api_key: str = field(default="", repr=False)
-    timeout: float = 12.0
+    timeout: float = settings.model.timeout_seconds
     thinking: bool | None = None
 
     def __post_init__(self) -> None:
@@ -70,7 +72,10 @@ class ChatClient:
         return cls(url, model, os.getenv(f"{prefix}_API_KEY", "").strip(),
                    thinking=(setting == "true") if setting else None)
 
-    def complete(self, messages: list[dict[str, str]], *, temperature: float = 0, max_tokens: int = 500) -> str:
+    def complete(
+        self, messages: list[dict[str, str]], *, temperature: float = settings.model.grading_temperature,
+        max_tokens: int = settings.model.grading_max_tokens,
+    ) -> str:
         body = {
             "model": self.model,
             "messages": messages,

@@ -11,8 +11,9 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from app.imports.documents import MAX_FILE_BYTES
-from app.imports.service import Upload, create_import, discard_uploads, read_import, storage_path
+from app.imports.documents import MAX_FILE_BYTES, MAX_FILE_MIB
+from app.imports.questions import MAX_QUESTIONS, MAX_QUESTION_CHARS
+from app.imports.service import MAX_MATERIALS, Upload, create_import, discard_uploads, read_import, storage_path
 from app.miniapp.courses import (
     EDITOR_ROLES, ORGANIZER, activate, as_course, groups_for, idempotency_key, organizer_course, related_member,
     require_member, save_schedule, set_paused,
@@ -32,7 +33,7 @@ from app.telegram.onboarding import issue_start_url
 router = APIRouter(prefix="/v1")
 Key = Annotated[str, Header(alias="Idempotency-Key")]
 DayTime = Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
-MAX_MULTIPART = 6 * MAX_FILE_BYTES + 256 * 1024
+MAX_MULTIPART = (1 + MAX_MATERIALS) * MAX_FILE_BYTES + 256 * 1024
 
 
 class Payload(BaseModel):
@@ -60,11 +61,11 @@ class Schedule(Payload):
 
 
 class Confirm(Payload):
-    questions: list[dict] = Field(min_length=1, max_length=60)
+    questions: list[dict] = Field(min_length=1, max_length=MAX_QUESTIONS)
 
 
 class SingleQuestion(Payload):
-    question: str = Field(min_length=1, max_length=500)
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
 
 
 class GenerateRubric(Payload):
@@ -205,10 +206,10 @@ async def limited_stream(request: Request):
 
 async def uploaded(value: UploadFile) -> Upload:
     if value.size is not None and value.size > MAX_FILE_BYTES:
-        raise ApiError("FILE_TOO_LARGE", "Максимальный размер файла — 10 МБ.", 413, filename=value.filename)
+        raise ApiError("FILE_TOO_LARGE", f"Максимальный размер файла — {MAX_FILE_MIB} МБ.", 413, filename=value.filename)
     data = await value.read(MAX_FILE_BYTES + 1)
     if len(data) > MAX_FILE_BYTES:
-        raise ApiError("FILE_TOO_LARGE", "Максимальный размер файла — 10 МБ.", 413, filename=value.filename)
+        raise ApiError("FILE_TOO_LARGE", f"Максимальный размер файла — {MAX_FILE_MIB} МБ.", 413, filename=value.filename)
     return Upload(value.filename or "", data)
 
 
@@ -219,8 +220,8 @@ async def add_import(course_id: UUID, request: Request, db: Database, user: Writ
     if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
         raise ApiError("INVALID_INPUT", "Загрузите вопросы в форме multipart/form-data.")
     try:
-        form = await MultiPartParser(request.headers, limited_stream(request), max_files=6, max_fields=2,
-                                     max_part_size=MAX_FILE_BYTES).parse()
+        form = await MultiPartParser(request.headers, limited_stream(request), max_files=1 + MAX_MATERIALS,
+                                     max_fields=2, max_part_size=MAX_FILE_BYTES).parse()
     except MultiPartException as exc:
         if exc.message == "BODY_TOO_LARGE" or "maximum size" in exc.message:
             raise ApiError("FILE_TOO_LARGE", "Превышен допустимый объём загрузки.", 413) from None
@@ -232,8 +233,10 @@ async def add_import(course_id: UUID, request: Request, db: Database, user: Writ
             raise ApiError("INVALID_INPUT", "В форме появилось неизвестное поле.")
         questions = form.getlist("questionText") + form.getlist("questionFile")
         materials = form.getlist("files") + form.getlist("files[]")
-        if len(questions) != 1 or len(materials) > 5 or not all(isinstance(file, UploadFile) for file in materials):
-            raise ApiError("INVALID_INPUT", "Добавьте текст либо один файл с вопросами и до пяти материалов.")
+        if (len(questions) != 1 or len(materials) > MAX_MATERIALS
+                or not all(isinstance(file, UploadFile) for file in materials)):
+            raise ApiError("INVALID_INPUT",
+                           f"Добавьте текст либо один файл с вопросами. Лимит файлов материалов — {MAX_MATERIALS}.")
         question = questions[0]
         if (not isinstance(question, (str, UploadFile))
                 or (isinstance(question, str) and not form.getlist("questionText"))

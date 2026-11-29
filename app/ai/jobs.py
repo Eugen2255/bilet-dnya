@@ -12,9 +12,10 @@ from app.ai.grading import Grade, Grader, RubricPoint
 from app.operations import record_error
 from app.practice import reconsider_personal_repeat, remember_weak_attempt
 from app.queue import enqueue_delivery
+from app.settings import settings
 
 
-RETRY_DELAYS = (15, 60)
+RETRY_DELAYS = settings.model.retry_delays_seconds
 POINTS = TypeAdapter(list[RubricPoint])
 
 

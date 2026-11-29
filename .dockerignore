@@ -1,6 +1,7 @@
 **
 !requirements.txt
 !requirements-web.txt
+!settings.toml
 !app/
 !app/**
 **/__pycache__/

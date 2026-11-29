@@ -4,6 +4,8 @@ from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from app.settings import settings
+
 
 class TelegramError(Exception):
     def __init__(self, code: int | None = None, retry_after: int | None = None):
@@ -27,7 +29,7 @@ class BotAPI:
             headers={"Content-Type": "application/json"},
         )
         try:
-            with urlopen(request, timeout=10) as response:
+            with urlopen(request, timeout=settings.telegram.timeout_seconds) as response:
                 payload = json.load(response)
         except HTTPError as exc:
             with exc:

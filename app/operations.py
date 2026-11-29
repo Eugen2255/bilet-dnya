@@ -114,6 +114,7 @@ def purge_expired(connection: Connection, storage: Path, *, as_of: datetime | No
         """, (now,)).fetchall()
         imports = delete_courses(cursor, [row["id"] for row in courses])
         cursor.execute("DELETE FROM web_sessions WHERE expires_at <= %s", (now,))
+        cursor.execute("DELETE FROM web_rate_limits WHERE expires_at <= %s", (now,))
         cursor.execute("DELETE FROM action_tokens WHERE expires_at <= %s", (now,))
         cursor.execute("DELETE FROM deletion_requests WHERE expires_at <= %s", (now,))
         cursor.execute("DELETE FROM operation_errors WHERE occurred_at <= %s - interval '7 days'", (now,))
@@ -155,6 +156,7 @@ def replay_restored(connection: Connection, path: Path) -> int:
             WHERE state IN ('queued', 'running') AND (type LIKE 'telegram_%%' OR type LIKE 'deliver_%%')
         """)
         cursor.execute("DELETE FROM web_sessions")
+        cursor.execute("DELETE FROM web_rate_limits")
         cursor.execute("DELETE FROM deletion_requests")
     return erased
 

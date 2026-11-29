@@ -16,12 +16,13 @@ from app.imports.documents import MAX_CHARS, MAX_FILE_BYTES, MAX_IMPORT_SECONDS,
 from app.imports.errors import ImportProblem
 from app.imports.questions import QUESTION_PROMPT_VERSION, draft_document_questions
 from app.queue import Job, enqueue_delivery
+from app.settings import settings
 
 
 logger = logging.getLogger(__name__)
 IMPORT_JOB_TYPE = "parse_import"
 IMPORT_LEASE_SECONDS = MAX_IMPORT_SECONDS + 60
-MAX_MATERIALS = 5
+MAX_MATERIALS = settings.imports.max_materials
 
 
 @dataclass(frozen=True)
@@ -55,7 +56,8 @@ def create_import(
     if not idempotency_key or len(idempotency_key) > 128 or not idempotency_key.isascii() or not idempotency_key.isprintable():
         raise ImportProblem("INVALID_INPUT", "Нужен Idempotency-Key длиной до 128 символов.")
     if (question_text is None) == (question_file is None) or len(materials) > MAX_MATERIALS:
-        raise ImportProblem("INVALID_INPUT", "Добавьте текст либо один файл с вопросами и до пяти файлов материалов.")
+        raise ImportProblem("INVALID_INPUT",
+                            f"Добавьте текст либо один файл с вопросами. Лимит файлов материалов — {MAX_MATERIALS}.")
 
     mode = "text" if question_text is not None else "file"
     first_upload = Upload("questions.txt", question_text.encode()) if question_text is not None else question_file
@@ -206,7 +208,7 @@ def extract_all(storage: Path, import_id: UUID, refs: list[dict]) -> list[dict]:
         pages = read_pages(ref["filename"], data, deadline=deadline)
         total += sum(len(page["text"]) for page in pages)
         if total > MAX_CHARS:
-            raise ImportProblem("TEXT_LIMIT", "Суммарный объём извлечённого текста превышает 200 000 знаков.",
+            raise ImportProblem("TEXT_LIMIT", f"Суммарный объём извлечённого текста превышает {MAX_CHARS} знаков.",
                                 filename=ref["filename"])
         records.append({**ref, "pages": pages})
     return records

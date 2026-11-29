@@ -12,11 +12,12 @@ from app.operations import record_error
 from app.queue import Job, enqueue_delivery
 from app.rubrics.drafts import RUBRIC_PROMPT_VERSION, generate_draft
 from app.rubrics.service import RUBRIC_JOB_TYPE
+from app.settings import settings
 
 
 CHUNK_SIZE = 1200
 CHUNK_OVERLAP = 150
-GENERATION_DELAYS = (15, 60)
+GENERATION_DELAYS = settings.model.retry_delays_seconds
 
 
 def defer_generation(cursor: Cursor, job: Job, problem: ModelError) -> bool:

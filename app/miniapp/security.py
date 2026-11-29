@@ -16,6 +16,7 @@ from psycopg import Connection
 from psycopg.rows import dict_row
 
 from app.miniapp.errors import ApiError
+from app.settings import settings
 
 
 SESSION_COOKIE = "bilet_session"
@@ -73,6 +74,26 @@ def db_connection():
 Database = Annotated[Connection, Depends(db_connection)]
 
 
+def enforce_rate_limit(db: Connection, user_id: UUID, scope: str, limit: int) -> None:
+    accepted = db.execute("""
+        INSERT INTO web_rate_limits AS bucket (user_id, scope, hits, expires_at)
+        VALUES (%s, %s, 1, statement_timestamp() + make_interval(secs => %s))
+        ON CONFLICT (user_id, scope) DO UPDATE
+        SET hits = CASE WHEN bucket.expires_at <= statement_timestamp() THEN 1 ELSE bucket.hits + 1 END,
+            expires_at = CASE WHEN bucket.expires_at <= statement_timestamp()
+                THEN EXCLUDED.expires_at ELSE bucket.expires_at END
+        WHERE bucket.expires_at <= statement_timestamp() OR bucket.hits < %s
+        RETURNING hits
+    """, (user_id, scope, settings.miniapp.window_seconds, limit)).fetchone()
+    if accepted is None:
+        row = db.execute("""
+            SELECT GREATEST(1, ceil(extract(epoch FROM expires_at - clock_timestamp())))::int AS delay
+            FROM web_rate_limits WHERE user_id = %s AND scope = %s
+        """, (user_id, scope)).fetchone()
+        raise ApiError("RATE_LIMITED", "Слишком много запросов. Попробуйте позже.", 429,
+                       retryAfter=row["delay"] if row else 1)
+
+
 def session_from_cookie(db: Database, token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None) -> Session:
     if not token or len(token) > 100:
         raise ApiError("AUTH_EXPIRED", "Откройте приложение заново из Telegram.", 401)
@@ -81,6 +102,7 @@ def session_from_cookie(db: Database, token: Annotated[str | None, Cookie(alias=
     """, (digest(token),)).fetchone()
     if row is None:
         raise ApiError("AUTH_EXPIRED", "Откройте приложение заново из Telegram.", 401)
+    enforce_rate_limit(db, row["user_id"], "api", settings.miniapp.requests_per_window)
     return Session(**row)
 
 
@@ -116,6 +138,7 @@ def create_session(db: Connection, telegram_id: int) -> tuple[UUID, str, str]:
             ON CONFLICT (telegram_user_id) DO UPDATE SET telegram_user_id = EXCLUDED.telegram_user_id
             RETURNING id
         """, (telegram_id,)).fetchone()["id"]
+        enforce_rate_limit(db, user_id, "login", settings.miniapp.logins_per_window)
         db.execute("DELETE FROM web_sessions WHERE expires_at <= clock_timestamp()")
         db.execute("""
             INSERT INTO web_sessions (token_hash, user_id, csrf_hash, expires_at)

@@ -4,10 +4,11 @@ from typing import Callable
 
 from app.ai.client import ModelError
 from app.imports.errors import ImportProblem
+from app.settings import settings
 
 
-MAX_QUESTIONS = 60
-MAX_QUESTION_CHARS = 500
+MAX_QUESTIONS = settings.imports.max_questions
+MAX_QUESTION_CHARS = settings.imports.max_question_chars
 QUESTION_PROMPT_VERSION = "import-v1"
 QUESTION_MARKER = re.compile(r"(?m)^[ \t]*(?:(?P<number>\d{1,3}[.)])|[•-])[ \t]+")
 QUESTION_PROMPT = """Выдели экзаменационные вопросы или темы из присланного текста по порядку.
@@ -97,8 +98,10 @@ def validate_questions(items: list[str], filename: str) -> list[dict]:
     if not normalized:
         raise ImportProblem("NO_QUESTIONS", "Список вопросов пуст.", filename=filename)
     if len(normalized) > MAX_QUESTIONS:
-        raise ImportProblem("TOO_MANY_QUESTIONS", "В списке может быть не больше 60 вопросов.", filename=filename)
+        raise ImportProblem("TOO_MANY_QUESTIONS", f"В списке может быть не больше {MAX_QUESTIONS} вопросов.",
+                            filename=filename)
     for ordinal, text in enumerate(normalized, 1):
         if len(text) > MAX_QUESTION_CHARS:
-            raise ImportProblem("QUESTION_TOO_LONG", f"Вопрос №{ordinal} длиннее 500 знаков.", filename=filename)
+            raise ImportProblem("QUESTION_TOO_LONG", f"Вопрос №{ordinal} длиннее {MAX_QUESTION_CHARS} знаков.",
+                                filename=filename)
     return [{"ordinal": i, "text": text} for i, text in enumerate(normalized, 1)]

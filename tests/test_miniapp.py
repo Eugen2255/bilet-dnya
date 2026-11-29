@@ -6,6 +6,7 @@ import unittest
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import UUID
@@ -142,6 +143,35 @@ class MiniAppTests(unittest.TestCase):
         self.assertIsNotNone(job)
         self.jobs.append(job.id)
         return job
+
+    def test_api_rate_limit_is_per_user_and_resets_after_the_window(self):
+        miniapp = SimpleNamespace(requests_per_window=2, logins_per_window=2, window_seconds=60)
+        with patch("app.miniapp.security.settings", SimpleNamespace(miniapp=miniapp)):
+            first, _ = self.login(STUDENT)
+            second, _ = self.login(STUDENT)
+            organizer, _ = self.login(ADMIN)
+            for client in (first, second):
+                self.assertEqual(client.get("/v1/groups").status_code, 200)
+
+            blocked = first.get("/v1/groups")
+            self.check_error(blocked, 429, "RATE_LIMITED")
+            error = blocked.json()["error"]
+            self.assertTrue(error["retryable"])
+            self.assertGreaterEqual(error["retryAfter"], 1)
+            self.assertLessEqual(error["retryAfter"], 60)
+            self.assertEqual(blocked.headers["Retry-After"], str(error["retryAfter"]))
+            self.assertEqual(organizer.get("/v1/groups").status_code, 200)
+
+            login = first.post("/v1/auth/telegram", headers={"Origin": ORIGIN},
+                               json={"initData": signed_data(STUDENT, datetime.now(timezone.utc))})
+            self.check_error(login, 429, "RATE_LIMITED")
+            self.assertNotIn("Set-Cookie", login.headers)
+            self.db.execute("""
+                UPDATE web_rate_limits SET expires_at = clock_timestamp() - interval '1 second'
+                WHERE user_id = (SELECT id FROM users WHERE telegram_user_id = %s)
+            """, (STUDENT,))
+            recovered, _ = self.login(STUDENT)
+            self.assertEqual(recovered.get("/v1/groups").status_code, 200)
 
     def test_typed_question_appends_and_generates_without_import_review(self):
         organizer, write = self.login(ADMIN)

@@ -2,10 +2,12 @@ from datetime import datetime, timedelta
 
 from psycopg import Cursor
 
+from app.settings import settings
 
-GLOBAL_INTERVAL = timedelta(milliseconds=40)
-PRIVATE_INTERVAL = timedelta(seconds=1)
-GROUP_INTERVAL = timedelta(seconds=3)
+
+GLOBAL_INTERVAL = timedelta(milliseconds=settings.telegram.global_interval_milliseconds)
+PRIVATE_INTERVAL = timedelta(seconds=settings.telegram.private_interval_seconds)
+GROUP_INTERVAL = timedelta(seconds=settings.telegram.group_interval_seconds)
 
 
 def reserve_send(cursor: Cursor, chat_id: int, *, pace: bool) -> tuple[bool, datetime | None]:

@@ -1,0 +1,48 @@
+# Runtime settings. Connection strings, provider IDs and keys use the environment.
+
+[miniapp]
+requests_per_window = 120
+logins_per_window = 10
+window_seconds = 60
+
+[worker]
+model_concurrency = 2
+prioritize_grading = true
+schedule_interval_seconds = 1
+active_poll_seconds = 0.05
+idle_poll_seconds = 0.25
+cleanup_interval_seconds = 60
+maintenance_interval_seconds = 3600
+reconnect_interval_seconds = 5
+
+[model]
+timeout_seconds = 12
+grading_temperature = 0.0
+grading_max_tokens = 500
+rubric_temperature = 0.2
+rubric_max_tokens = 1000
+retry_delays_seconds = [15, 60]
+
+[telegram]
+timeout_seconds = 10
+global_interval_milliseconds = 40
+private_interval_seconds = 1
+group_interval_seconds = 3
+grading_notice_seconds = 25
+prioritize_acknowledgements = true
+
+[imports]
+max_file_mib = 10
+max_pages = 30
+max_total_chars = 200000
+max_questions = 60
+max_question_chars = 500
+max_materials = 5
+timeout_seconds = 180
+ocr_timeout_seconds = 15
+
+[practice]
+daily_ticket_limit = 8
+max_answer_chars = 1000
+first_repeat_days = 2
+second_repeat_days = 7

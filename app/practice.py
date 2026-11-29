@@ -4,8 +4,10 @@ from uuid import UUID
 
 from psycopg import Cursor
 
+from app.settings import settings
 
-DAILY_LIMIT = 8
+
+DAILY_LIMIT = settings.practice.daily_ticket_limit
 PASSES_PER_TICKET = 2
 
 
@@ -146,7 +148,8 @@ def start_repeat(
     cursor: Cursor, course: dict, ticket_id: UUID, day: date, *,
     member_id: UUID | None = None, attempt_id: UUID | None = None,
 ) -> None:
-    due = next_study_day(day + timedelta(days=2), course["exam_date"], course["weekdays"])
+    due = next_study_day(day + timedelta(days=settings.practice.first_repeat_days),
+                         course["exam_date"], course["weekdays"])
     if due is not None:
         cursor.execute("""
             INSERT INTO repeats (course_id, group_id, ticket_id, member_id, due_day, step, origin_attempt_id)
@@ -161,7 +164,8 @@ def issue_repeat(cursor: Cursor, course: dict, repeat_id: UUID, day: date) -> No
     """, (repeat_id,)).fetchone()
     if row is None or row["step"] != 1:
         return
-    due = next_study_day(day + timedelta(days=7), course["exam_date"], course["weekdays"])
+    due = next_study_day(day + timedelta(days=settings.practice.second_repeat_days),
+                         course["exam_date"], course["weekdays"])
     if due is not None:
         cursor.execute("""
             INSERT INTO repeats (course_id, group_id, ticket_id, member_id, due_day, step, chain_id, origin_attempt_id)

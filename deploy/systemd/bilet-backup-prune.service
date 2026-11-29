@@ -1,0 +1,8 @@
+[Unit]
+Description=Remove expired Bilet dnya backups
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/bilet-dnya
+UMask=0077
+ExecStart=/usr/bin/flock -w 60 /run/lock/bilet-backup.lock /bin/sh deploy/backup.sh --prune

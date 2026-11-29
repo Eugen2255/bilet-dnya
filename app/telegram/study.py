@@ -10,6 +10,7 @@ from app.practice import ensure_portion
 from app.privacy import confirm_deletion, request_deletion
 from app.queue import enqueue_delivery
 from app.reviews import report_rubric, request_appeal
+from app.settings import settings
 from app.telegram.onboarding import mini_app_button, reply
 
 
@@ -156,7 +157,7 @@ def prompt_receipt_pending(cursor: Cursor, event: StudyEvent, received_at: datet
             WHERE u.telegram_user_id = %s AND u.dm_chat_id = %s AND m.state = 'active'
                 AND a.day = (%s::timestamptz AT TIME ZONE c.timezone)::date
         )
-        SELECT %s::timestamptz + interval '11 seconds' > clock_timestamp()
+        SELECT %s::timestamptz + make_interval(secs => %s) > clock_timestamp()
             AND NOT EXISTS (SELECT FROM assignments_for_reply WHERE dm_message_id = %s)
             AND EXISTS (
                 SELECT FROM assignments_for_reply AS a
@@ -164,13 +165,15 @@ def prompt_receipt_pending(cursor: Cursor, event: StudyEvent, received_at: datet
                 WHERE a.state = 'open' AND j.state = 'running'
                     AND j.result = '{"sending": true}'::jsonb AND j.lease_until > clock_timestamp()
             ) AS pending
-    """, (event.user_id, event.chat_id, received_at, received_at, event.message_id)).fetchone()["pending"]
+    """, (event.user_id, event.chat_id, received_at, received_at,
+          settings.telegram.timeout_seconds + 1, event.message_id)).fetchone()["pending"]
 
 
 def accept_answer(cursor: Cursor, update_id: int, event: StudyEvent, received_at: datetime) -> None:
     text = normalize("NFC", event.text.strip())
-    if event.message_id is None or not 1 <= len(text) <= 1000:
-        reply(cursor, update_id, event.chat_id, "Выберите билет через /today и ответьте текстом до 1000 знаков.")
+    if event.message_id is None or not 1 <= len(text) <= settings.practice.max_answer_chars:
+        reply(cursor, update_id, event.chat_id,
+              f"Выберите билет через /today и ответьте текстом до {settings.practice.max_answer_chars} знаков.")
         return
     # A reply received before the exam may reach the worker after the course closes.
     assignment = cursor.execute("""
@@ -204,7 +207,7 @@ def accept_answer(cursor: Cursor, update_id: int, event: StudyEvent, received_at
             VALUES (%s, 'deliver_grade_delay', %s, %s)
             ON CONFLICT (key) DO NOTHING
         """, (f"deliver_grade_delay:{attempt_id}", Jsonb({"attemptId": attempt_id}),
-              received_at + timedelta(seconds=25)))
+              received_at + timedelta(seconds=settings.telegram.grading_notice_seconds)))
         enqueue_delivery(cursor, f"deliver_answer_ack:{attempt_id}", "deliver_answer_ack", {"attemptId": attempt_id})
 
 

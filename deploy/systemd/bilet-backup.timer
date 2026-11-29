@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily Bilet dnya backup
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 Asia/Novosibirsk
+Persistent=true
+
+[Install]
+WantedBy=timers.target

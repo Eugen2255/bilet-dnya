@@ -16,14 +16,16 @@ from defusedxml.common import DefusedXmlException
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from app.imports.errors import ImportProblem
+from app.settings import settings
 
 
-MAX_FILE_BYTES = 10 * 1024 * 1024
-MAX_PAGES = 30
-MAX_CHARS = 200_000
+MAX_FILE_MIB = settings.imports.max_file_mib
+MAX_FILE_BYTES = MAX_FILE_MIB * 1024 * 1024
+MAX_PAGES = settings.imports.max_pages
+MAX_CHARS = settings.imports.max_total_chars
 MAX_DOCX_UNPACKED = 25 * 1024 * 1024
 MAX_PIXELS = 20_000_000
-MAX_IMPORT_SECONDS = 180
+MAX_IMPORT_SECONDS = settings.imports.timeout_seconds
 WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 W = "{" + WORD_NS + "}"
 EXTENSIONS = {".txt": "txt", ".pdf": "pdf", ".docx": "docx", ".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png"}
@@ -39,7 +41,7 @@ def detect_format(filename: str, data: bytes) -> str:
     if not data:
         raise ImportProblem("UNREADABLE_FILE", "Файл пуст.", filename=filename)
     if len(data) > MAX_FILE_BYTES:
-        raise ImportProblem("FILE_TOO_LARGE", "Максимальный размер файла — 10 МБ.", filename=filename)
+        raise ImportProblem("FILE_TOO_LARGE", f"Максимальный размер файла — {MAX_FILE_MIB} МБ.", filename=filename)
     if data.startswith(b"%PDF-"):
         actual = "pdf"
     elif data.startswith(b"PK\x03\x04"):
@@ -79,7 +81,7 @@ def read_pages(filename: str, data: bytes, *, deadline: float) -> list[dict]:
     if not result:
         raise ImportProblem("UNREADABLE_FILE", "В файле не найден текст.", filename=filename)
     if sum(len(row["text"]) for row in result) > MAX_CHARS:
-        raise ImportProblem("TEXT_LIMIT", "Превышен лимит в 200 000 извлечённых знаков.", filename=filename)
+        raise ImportProblem("TEXT_LIMIT", f"Превышен лимит в {MAX_CHARS} извлечённых знаков.", filename=filename)
     return result
 
 
@@ -89,7 +91,7 @@ def page_record(kind: str, number: int, value: str) -> dict:
 
 def check_page_count(count: int, filename: str) -> None:
     if count > MAX_PAGES:
-        raise ImportProblem("TOO_MANY_PAGES", "В файле может быть не больше 30 страниц.", filename=filename)
+        raise ImportProblem("TOO_MANY_PAGES", f"В файле может быть не больше {MAX_PAGES} страниц.", filename=filename)
 
 
 def docx_value(node: Element, path: str) -> str | None:
@@ -238,7 +240,7 @@ def read_pdf(filename: str, data: bytes, deadline: float) -> list[dict]:
                             text = ocr(bitmap.to_pil(), filename, section, deadline)
                 total += len(text)
                 if total > MAX_CHARS:
-                    raise ImportProblem("TEXT_LIMIT", "Превышен лимит в 200 000 извлечённых знаков.",
+                    raise ImportProblem("TEXT_LIMIT", f"Превышен лимит в {MAX_CHARS} извлечённых знаков.",
                                         filename=filename, page=section)
                 rows.append({"locator": {"page": section}, "text": text})
             return rows
@@ -271,7 +273,8 @@ def ocr(image: Image.Image, filename: str, page: int, deadline: float) -> str:
     try:
         process = subprocess.run(
             [executable, "stdin", "stdout", "-l", "rus+eng", "--psm", "3"],
-            input=buffer.getvalue(), capture_output=True, timeout=min(15, remaining_time(deadline, filename, page)),
+            input=buffer.getvalue(), capture_output=True,
+            timeout=min(settings.imports.ocr_timeout_seconds, remaining_time(deadline, filename, page)),
             check=True,
         )
     except subprocess.TimeoutExpired:
