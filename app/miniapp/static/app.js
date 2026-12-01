@@ -18,6 +18,8 @@ const allowed = ".txt,.pdf,.docx,.jpg,.jpeg,.png";
 const imports = new Map();
 const quickImports = new Map();
 let csrf = "";
+// Telegram Web opens the app in a cross-site iframe, where browsers drop the session cookie.
+let session = "";
 let groups = [];
 let selectedGroup = "";
 let selectedCourse = "";
@@ -87,6 +89,8 @@ function busy(control, handler) {
 async function api(path, options = {}) {
     const headers = new Headers();
     let body;
+    if (session)
+        headers.set("Authorization", "Bearer " + session);
     if (options.method && options.method !== "GET") {
         if (csrf)
             headers.set("X-CSRF-Token", csrf);
@@ -821,8 +825,11 @@ async function mainPage() {
     }
     telegram.ready();
     telegram.expand();
-    const result = await api("/auth/telegram", { method: "POST", body: { initData: telegram.initData } });
+    const result = await api("/auth/telegram", {
+        method: "POST", body: { initData: telegram.initData },
+    });
     csrf = result.csrfToken;
+    session = result.sessionToken;
     await loadGroups();
     const params = new URLSearchParams(window.location.search);
     const requestedCourse = params.get("course");

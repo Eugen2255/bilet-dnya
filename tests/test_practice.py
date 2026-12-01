@@ -71,12 +71,14 @@ class PracticeIntegrationTests(unittest.TestCase):
                 self.assertEqual((plan["daily_target"], plan["assigned_count"]), (1, 1))
                 for member, uid in zip([existing, *middle, late], range(900000003001, 900000003005), strict=True):
                     is_late = member == late
+                    answered_at = cutoff + timedelta(seconds=1 if is_late else -1)
                     attempt = cursor.execute("""
-                        INSERT INTO attempts (assignment_id, telegram_update_id, body, status, result, graded_at)
-                        SELECT id, %s, 'Личный текст', 'graded', %s, %s FROM assignments
+                        INSERT INTO attempts (assignment_id, telegram_update_id, body, status, result,
+                            submitted_at, graded_at)
+                        SELECT id, %s, 'Личный текст', 'graded', %s, %s, %s FROM assignments
                         WHERE course_id = %s AND member_id = %s AND day = %s RETURNING id
                     """, (uid, Jsonb({"score": 5 if is_late else 2, "missingIds": ["p1"], "errors": ["Личный фрагмент"]}),
-                          cutoff + timedelta(seconds=1 if is_late else -1), COURSE, member, FRIDAY)).fetchone()["id"]
+                          answered_at, answered_at, COURSE, member, FRIDAY)).fetchone()["id"]
                     if member == existing:
                         remember_weak_attempt(cursor, attempt)
                         remember_weak_attempt(cursor, attempt)

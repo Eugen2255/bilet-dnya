@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import time
+import zlib
 from contextlib import closing
 from io import BytesIO
 from pathlib import PurePosixPath
@@ -198,7 +199,9 @@ def read_docx(filename: str, data: bytes) -> list[dict]:
                          if "word/numbering.xml" in members else Element("numbering"))
             styles = (xml.fromstring(archive.read("word/styles.xml"))
                       if "word/styles.xml" in members else Element("styles"))
-    except (BadZipFile, OSError, KeyError, RuntimeError, xml.ParseError, DefusedXmlException):
+    # A damaged entry raises zlib.error, a truncated one EOFError and an unknown compression NotImplementedError.
+    except (BadZipFile, OSError, KeyError, RuntimeError, EOFError, NotImplementedError, zlib.error,
+            xml.ParseError, DefusedXmlException):
         raise ImportProblem("UNREADABLE_FILE", "Не удалось прочитать DOCX.", filename=filename) from None
 
     explicit = sum(node.get(W + "type") == "page" for node in root.iter(W + "br"))

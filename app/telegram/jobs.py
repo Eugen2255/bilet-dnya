@@ -22,6 +22,17 @@ TELEGRAM_JOB_TYPES = (
     "deliver_answer_ack",
 )
 MAX_TRIES = 3
+# A request that never reached Telegram is safe to repeat. Retries after 5, 15, 45 and 135 seconds
+# outlast a short network outage.
+MAX_UNSENT_TRIES = 5
+UNSENT_RETRY_SECONDS = 5
+
+
+def retry_delay(error: TelegramError, tries: int) -> float | None:
+    """Seconds before the next attempt of an unsent request, or None when it must not be repeated."""
+    if not error.unsent or tries >= MAX_UNSENT_TRIES:
+        return None
+    return UNSENT_RETRY_SECONDS * 3 ** (tries - 1)
 
 
 def leased_job(cursor: Cursor, job: Job, *, lock: bool = True) -> dict | None:
@@ -45,13 +56,15 @@ def finish_job(cursor: Cursor, job: Job, state: str, result: dict, *, clear_payl
     return state
 
 
-def defer_job(cursor: Cursor, job: Job, error: TelegramError, *, retry_at: datetime | None = None) -> str:
+def defer_job(
+    cursor: Cursor, job: Job, error: TelegramError, *, retry_at: datetime | None = None, delay: float | None = None,
+) -> str:
     record_error(cursor, job.id, "telegram", str(error.code or "UNAVAILABLE"))
     cursor.execute("""
         UPDATE jobs SET state = 'queued', lease_until = NULL, result = NULL,
             run_at = COALESCE(%s, clock_timestamp() + make_interval(secs => %s))
         WHERE id = %s
-    """, (retry_at, error.retry_after or 5, job.id))
+    """, (retry_at, delay or error.retry_after or 5, job.id))
     return "queued"
 
 
@@ -94,6 +107,8 @@ def handle_update_job(connection: Connection, job: Job, bot: BotAPI) -> str:
             chat_id = command.chat_id
         if chat_id:
             restore_chat(cursor, chat_id, update["received_at"])
+        if error is not None and (delay := retry_delay(error, current["tries"])) is not None:
+            return defer_job(cursor, job, error, delay=delay)
         if error is not None and error.transient and current["tries"] < MAX_TRIES:
             return defer_job(cursor, job, error)
         result = {}
@@ -136,6 +151,8 @@ def handle_reply_job(connection: Connection, job: Job, bot: BotAPI, *, pace: boo
                     return "lease_lost"
                 if current["result"] == {"sending": True}:
                     return finish_job(cursor, job, "delivery_unknown", {}, clear_payload=True)
+                if (delay := retry_delay(failure, current["tries"])) is not None:
+                    return defer_job(cursor, job, failure, delay=delay)
                 if failure.transient and current["tries"] < MAX_TRIES:
                     return defer_job(cursor, job, failure)
                 return finish_job(cursor, job, "failed", {"error": failure.code}, clear_payload=True)
@@ -191,7 +208,10 @@ def handle_reply_job(connection: Connection, job: Job, bot: BotAPI, *, pace: boo
             retry_at = pause_sends(cursor, error.retry_after or 5) if chat_id else None
             if current["tries"] < MAX_TRIES:
                 return defer_job(cursor, job, error, retry_at=retry_at)
+        if (delay := retry_delay(error, current["tries"])) is not None:
+            return defer_job(cursor, job, error, delay=delay)
         if error.code == 403 and chat_id:
             block_chat(cursor, chat_id, send_started_at)
-        state = "delivery_unknown" if error.code != 429 and error.transient else "failed"
+        # Without a response Telegram may have sent the message, unless the request never left.
+        state = "delivery_unknown" if error.code != 429 and error.transient and not error.unsent else "failed"
         return finish_job(cursor, job, state, {"error": error.code}, clear_payload=True)

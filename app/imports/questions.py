@@ -61,7 +61,8 @@ def draft_questions(
     markers = list(QUESTION_MARKER.finditer(text))
     first_numbered = next((marker.start() for marker in markers if marker["number"]), len(text))
     # Document extraction can remove indentation from bullet subpoints.
-    markers = [marker for marker in markers if marker["number"] or marker.start() < first_numbered]
+    markers = without_numbered_subpoints(
+        [marker for marker in markers if marker["number"] or marker.start() < first_numbered])
     if markers:
         boundaries = [marker.start() for marker in markers[1:]] + [len(text)]
         items = [text[marker.end():end] for marker, end in zip(markers, boundaries, strict=True)]
@@ -91,6 +92,27 @@ def draft_questions(
         except (ModelError, ImportProblem, KeyError, TypeError, ValueError):
             pass
     return validate_questions(lines, filename), ["Список разбит по строкам. Проверьте заголовки и переносы."], False
+
+
+def without_numbered_subpoints(markers: list[re.Match]) -> list[re.Match]:
+    """Drop numbered subpoints such as 1) and 2) under 1., so they stay in the parent question.
+
+    Extraction loses indentation, so a subpoint is a marker with the other delimiter that restarts at 1
+    or continues such a run. A marker with the questions' own delimiter always starts a new question.
+    """
+    kept, delimiter, subpoint = [], None, None
+    for marker in markers:
+        if number := marker["number"]:
+            value = int(number[:-1])
+            if delimiter is None:
+                delimiter = number[-1]
+            elif number[-1] == delimiter:
+                subpoint = None
+            elif value == 1 or (subpoint is not None and value == subpoint + 1):
+                subpoint = value
+                continue
+        kept.append(marker)
+    return kept
 
 
 def validate_questions(items: list[str], filename: str) -> list[dict]:

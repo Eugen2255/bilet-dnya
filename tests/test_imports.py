@@ -1,12 +1,15 @@
 import os
 import shutil
+import struct
 import time
 import unittest
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from uuid import UUID
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import psycopg
 from PIL import Image, ImageDraw, ImageFont
@@ -14,7 +17,9 @@ from PIL import Image, ImageDraw, ImageFont
 from app.imports.documents import MAX_FILE_BYTES, clean_pasted_text, detect_format, read_pages
 from app.imports.errors import ImportProblem
 from app.imports.questions import draft_document_questions, draft_questions
-from app.imports.service import IMPORT_JOB_TYPE, Upload, create_import, expire_uploads, handle_import_job, read_import
+from app.imports.service import (
+    IMPORT_JOB_TYPE, Upload, create_import, expire_uploads, extract_all, handle_import_job, read_import,
+)
 from app.queue import claim_job
 from test_worker import COURSE
 
@@ -194,6 +199,45 @@ class ImportFormatTests(unittest.TestCase):
         ])
         self.assertEqual(warnings, [])
         self.assertFalse(used)
+
+    def test_numbered_subpoints_with_another_delimiter_stay_in_their_question(self):
+        source = "1. Нормальные формы:\n   1) первая\n   2) вторая\n2. Индексы?\n   1) B-дерево\n3. Транзакции?"
+        pages = self.extract("questions.txt", source.encode())
+        questions, _, _ = draft_questions(pages[0]["text"], "questions.txt")
+        self.assertEqual([question["text"] for question in questions],
+                         ["Нормальные формы: 1) первая 2) вторая", "Индексы? 1) B-дерево", "Транзакции?"])
+        questions, _, _ = draft_questions("1) Ключ?\n1. Первичный\n2. Внешний\n2) Индекс?", "questions.txt")
+        self.assertEqual([question["text"] for question in questions],
+                         ["Ключ? 1. Первичный 2. Внешний", "Индекс?"])
+        # Sections that restart numbering with the same delimiter are still separate questions.
+        sections = "1. Что такое ключ?\n2. Что такое индекс?\n1. Создайте таблицу.\n2. Добавьте индекс."
+        self.assertEqual(len(draft_questions(sections, "questions.txt")[0]), 4)
+
+    def test_damaged_docx_is_unreadable(self):
+        stream = BytesIO()
+        with ZipFile(BytesIO(docx_text())) as source, ZipFile(stream, "w", ZIP_DEFLATED) as target:
+            for name in source.namelist():
+                target.writestr(name, source.read(name))
+        data = bytearray(stream.getvalue())
+        with ZipFile(BytesIO(bytes(data))) as archive:
+            entry = archive.getinfo("word/document.xml")
+        start = entry.header_offset + 30 + len(entry.filename.encode()) + len(entry.extra)
+        # Deflate block type 3 is invalid, so zipfile raises zlib.error instead of BadZipFile.
+        data[start:start + entry.compress_size] = b"\xff" * entry.compress_size
+        with self.assertRaises(ImportProblem) as error:
+            self.extract("questions.docx", bytes(data))
+        self.assertEqual((error.exception.code, error.exception.filename), ("UNREADABLE_FILE", "questions.docx"))
+
+    def test_unexpected_parser_error_fails_the_file(self):
+        with TemporaryDirectory() as temp:
+            storage, import_id, data = Path(temp), UUID(int=1), b"\x89PNG\r\n\x1a\nbroken"
+            (storage / str(import_id)).mkdir()
+            (storage / str(import_id) / "1.upload").write_bytes(data)
+            ref = {"ordinal": 1, "filename": "scan.png", "sha256": sha256(data).hexdigest()}
+            with patch("app.imports.service.read_pages", side_effect=struct.error("bad chunk")), \
+                    self.assertRaises(ImportProblem) as error:
+                extract_all(storage, import_id, [ref])
+        self.assertEqual((error.exception.code, error.exception.filename), ("UNREADABLE_FILE", "scan.png"))
 
     def test_bullet_only_questions_remain_separate(self):
         questions, _, used = draft_questions("- Что такое ключ?\n• Что такое транзакция?", "questions.txt")

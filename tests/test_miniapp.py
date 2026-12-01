@@ -173,6 +173,23 @@ class MiniAppTests(unittest.TestCase):
             recovered, _ = self.login(STUDENT)
             self.assertEqual(recovered.get("/v1/groups").status_code, 200)
 
+    def test_session_token_header_works_without_the_cookie(self):
+        login = self.client().post("/v1/auth/telegram", headers={"Origin": ORIGIN},
+                                   json={"initData": signed_data(ADMIN, datetime.now(timezone.utc))})
+        self.assertEqual(login.status_code, 200, login.text)
+        token, csrf = login.json()["sessionToken"], login.json()["csrfToken"]
+        # Telegram Web runs the Mini App in a cross-site iframe, where the browser drops the cookie.
+        iframe = self.client()
+        self.check_error(iframe.get("/v1/groups"), 401, "AUTH_EXPIRED")
+        bearer = {"Authorization": "Bearer " + token}
+        self.assertEqual(iframe.get("/v1/groups", headers=bearer).json()["items"][0]["role"], "organizer")
+        self.check_error(iframe.get("/v1/groups", headers={"Authorization": "Basic " + token}), 401, "AUTH_EXPIRED")
+        self.check_error(iframe.post(f"/v1/groups/{self.group}/courses", headers={**bearer, "Origin": ORIGIN},
+                                     json={"title": "Базы данных"}), 403, "FORBIDDEN")
+        created = iframe.post(f"/v1/groups/{self.group}/courses",
+                              headers={**bearer, "Origin": ORIGIN, "X-CSRF-Token": csrf}, json={"title": "Базы данных"})
+        self.assertEqual(created.status_code, 201, created.text)
+
     def test_typed_question_appends_and_generates_without_import_review(self):
         organizer, write = self.login(ADMIN)
         student, student_write = self.login(STUDENT)

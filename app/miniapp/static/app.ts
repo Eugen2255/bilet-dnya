@@ -56,6 +56,8 @@ const allowed = ".txt,.pdf,.docx,.jpg,.jpeg,.png";
 const imports = new Map<string, string>();
 const quickImports = new Map<string, QuickImport | null>();
 let csrf = "";
+// Telegram Web opens the app in a cross-site iframe, where browsers drop the session cookie.
+let session = "";
 let groups: Group[] = [];
 let selectedGroup = "";
 let selectedCourse = "";
@@ -135,6 +137,7 @@ function busy(control: HTMLButtonElement, handler: () => Promise<void>): void {
 async function api<T>(path: string, options: RequestOptions = {}): Promise<T> {
     const headers = new Headers();
     let body: string | FormData | undefined;
+    if (session) headers.set("Authorization", "Bearer " + session);
     if (options.method && options.method !== "GET") {
         if (csrf) headers.set("X-CSRF-Token", csrf);
         if (options.key) headers.set("Idempotency-Key", options.key);
@@ -810,8 +813,11 @@ async function mainPage(): Promise<void> {
     }
     telegram.ready();
     telegram.expand();
-    const result = await api<{ csrfToken: string }>("/auth/telegram", { method: "POST", body: { initData: telegram.initData } });
+    const result = await api<{ csrfToken: string; sessionToken: string }>("/auth/telegram", {
+        method: "POST", body: { initData: telegram.initData },
+    });
     csrf = result.csrfToken;
+    session = result.sessionToken;
     await loadGroups();
     const params = new URLSearchParams(window.location.search);
     const requestedCourse = params.get("course");

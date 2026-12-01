@@ -1,8 +1,10 @@
 import os
+import socket
 import unittest
 from datetime import timedelta
 from itertools import count
 from unittest.mock import patch
+from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 
 import psycopg
@@ -11,7 +13,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from app.queue import claim_job, enqueue_delivery
-from app.telegram.api import TelegramError
+from app.telegram.api import BotAPI, TelegramError
 from app.telegram.jobs import handle_reply_job, handle_update_job
 from app.telegram.onboarding import INVALID_LINK, NOT_MEMBER, token_hash
 from app.telegram.webhook import Update, telegram_webhook
@@ -38,6 +40,22 @@ class FakeBot:
             raise self.send_error
         self.messages.append(payload)
         return len(self.messages)
+
+
+class BotAPITests(unittest.TestCase):
+    def test_connection_failures_are_marked_unsent(self):
+        bot = BotAPI("123:test-token")
+        for failure, unsent in [
+            (URLError(socket.gaierror(-3, "Temporary failure in name resolution")), True),
+            (URLError(ConnectionRefusedError()), True),
+            # A read timeout comes after the request was sent, so Telegram may have delivered it.
+            (TimeoutError("The read operation timed out"), False),
+        ]:
+            with self.subTest(failure=failure), patch("app.telegram.api.urlopen", side_effect=failure), \
+                    self.assertRaises(TelegramError) as error:
+                bot.send({"chat_id": 1, "text": "Тест"})
+            self.assertEqual((error.exception.code, error.exception.transient, error.exception.unsent),
+                             (None, True, unsent))
 
 
 class WebhookTests(unittest.TestCase):
@@ -165,6 +183,30 @@ class OnboardingTests(unittest.TestCase):
         self.bot.send_error = TelegramError()
         self.assertEqual(handle_reply_job(self.db, second, self.bot), "delivery_unknown")
         self.assertIsNone(claim_job(self.db, ("telegram_reply",), 60))
+
+    def test_unsent_request_is_retried_until_the_network_returns(self):
+        def run_again(job):
+            self.db.execute("UPDATE jobs SET run_at = clock_timestamp() WHERE id = %s", (job.id,))
+            return claim_job(self.db, ("telegram_reply",), 60)
+
+        job = self.queue_reply("unsent", ADMIN)
+        self.bot.send_error = TelegramError(unsent=True)
+        for delay in (5, 15, 45, 135):
+            self.assertEqual(handle_reply_job(self.db, job, self.bot), "queued")
+            row = self.db.execute("""
+                SELECT extract(epoch FROM run_at - clock_timestamp()) AS delay, result FROM jobs WHERE id = %s
+            """, (job.id,)).fetchone()
+            self.assertAlmostEqual(float(row["delay"]), delay, delta=2)
+            self.assertIsNone(row["result"])
+            job = run_again(job)
+        # The request never left, so the final state is failed rather than delivery_unknown.
+        self.assertEqual(handle_reply_job(self.db, job, self.bot), "failed")
+
+        recovered = self.queue_reply("recovered", ADMIN)
+        self.assertEqual(handle_reply_job(self.db, recovered, self.bot), "queued")
+        self.bot.send_error = None
+        self.assertEqual(handle_reply_job(self.db, run_again(recovered), self.bot), "done")
+        self.assertEqual([message["chat_id"] for message in self.bot.messages], [ADMIN])
 
     def test_send_reservations_limit_bot_and_chat_independently(self):
         with patch("app.telegram.rate_limit.GLOBAL_INTERVAL", timedelta(seconds=10)):

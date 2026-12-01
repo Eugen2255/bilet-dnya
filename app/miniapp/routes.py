@@ -97,7 +97,7 @@ def login(payload: Login, request: Request, response: Response, db: Database):
     user = verify_init_data(payload.initData, bot_token, datetime.now(timezone.utc))
     user_id, token, csrf = create_session(db, user)
     response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_AGE, secure=True, httponly=True, samesite="lax", path="/v1")
-    return {"userId": str(user_id), "csrfToken": csrf}
+    return {"userId": str(user_id), "csrfToken": csrf, "sessionToken": token}
 
 
 @router.get("/groups")

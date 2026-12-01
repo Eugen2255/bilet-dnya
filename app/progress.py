@@ -20,6 +20,17 @@ def day_grades(cursor: Cursor, course_id: UUID, day: date, cutoff: datetime) -> 
     """, (cutoff, course_id, day, cutoff)).fetchall()
 
 
+def responded_students(cursor: Cursor, course_id: UUID, day: date, cutoff: datetime) -> int:
+    """Active students who sent an answer for the day, graded or not, so a model outage does not hide them."""
+    return cursor.execute("""
+        SELECT count(DISTINCT a.member_id) AS count
+        FROM assignments AS a JOIN memberships AS m ON m.id = a.member_id
+        JOIN attempts AS p ON p.assignment_id = a.id
+        WHERE a.course_id = %s AND a.day = %s AND m.role = 'student' AND m.state = 'active'
+            AND p.submitted_at <= %s
+    """, (course_id, day, cutoff)).fetchone()["count"]
+
+
 def latest_grades(cursor: Cursor, course_id: UUID, last_day: date, cutoff: datetime) -> list[dict]:
     """Each active student's most recent graded answer per ticket over the whole course."""
     return cursor.execute("""
@@ -89,7 +100,7 @@ def snapshot(cursor: Cursor, course: dict, day: date, cutoff: datetime) -> dict:
     return {
         "asOf": cutoff.isoformat(),
         "active": active_students(cursor, course["group_id"]),
-        "responded": len({row["member_id"] for row in grades}),
+        "responded": responded_students(cursor, course["id"], day, cutoff),
         "graded": len(grades),
         "meanScore": round(sum(row["result"]["score"] for row in grades) / len(grades), 2) if grades else None,
         "weakTickets": weak,
@@ -167,12 +178,11 @@ def read_dashboard(
             "nextReviewOn": by_due.get(ticket["id"]),
         })
     if course["role"] in {"organizer", "teacher"}:
-        current = day_grades(cursor, course_id, today, as_of)
         # Weak tickets use each student's latest result, so editors see gaps accumulated across the course.
         weak, _ = group_stats(latest_grades(cursor, course_id, today, as_of))
         result["group"] = {
             "active": active_students(cursor, course["group_id"]),
-            "responded": len({row["member_id"] for row in current}),
+            "responded": responded_students(cursor, course_id, today, as_of),
             "weakTickets": weak,
         }
     return result

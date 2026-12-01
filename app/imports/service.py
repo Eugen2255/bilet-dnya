@@ -209,7 +209,15 @@ def extract_all(storage: Path, import_id: UUID, refs: list[dict]) -> list[dict]:
         if sha256(data).hexdigest() != ref["sha256"]:
             raise ImportProblem("UNREADABLE_FILE", "Временный файл повреждён. Загрузите его заново.",
                                 filename=ref["filename"])
-        pages = read_pages(ref["filename"], data, deadline=deadline)
+        try:
+            pages = read_pages(ref["filename"], data, deadline=deadline)
+        except ImportProblem:
+            raise
+        except Exception as error:
+            # Parsers of uploaded files raise many exception types. An escaped one would leave the import
+            # processing and the job would be claimed again until the uploads expire.
+            logger.warning("Unexpected %s.%s while reading an upload", type(error).__module__, type(error).__name__)
+            raise ImportProblem("UNREADABLE_FILE", "Не удалось прочитать файл.", filename=ref["filename"]) from None
         total += sum(len(page["text"]) for page in pages)
         if total > MAX_CHARS:
             raise ImportProblem("TEXT_LIMIT", f"Суммарный объём извлечённого текста превышает {MAX_CHARS} знаков.",

@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID
 
 import psycopg
-from fastapi import Cookie, Depends, Request
+from fastapi import Cookie, Depends, Header, Request
 from psycopg import Connection
 from psycopg.rows import dict_row
 
@@ -94,7 +94,18 @@ def enforce_rate_limit(db: Connection, user_id: UUID, scope: str, limit: int) ->
                        retryAfter=row["delay"] if row else 1)
 
 
-def session_from_cookie(db: Database, token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None) -> Session:
+def session_from_request(
+    db: Database,
+    authorization: Annotated[str | None, Header()] = None,
+    cookie: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+) -> Session:
+    # Telegram Web runs the Mini App in a cross-site iframe, where browsers drop the cookie.
+    # The client therefore sends the token in a header. The cookie serves clients that predate it.
+    if authorization is not None:
+        scheme, _, token = authorization.partition(" ")
+        token = token if scheme.lower() == "bearer" else None
+    else:
+        token = cookie
     if not token or len(token) > 100:
         raise ApiError("AUTH_EXPIRED", "Откройте приложение заново из Telegram.", 401)
     row = db.execute("""
@@ -106,7 +117,7 @@ def session_from_cookie(db: Database, token: Annotated[str | None, Cookie(alias=
     return Session(**row)
 
 
-Reader = Annotated[Session, Depends(session_from_cookie)]
+Reader = Annotated[Session, Depends(session_from_request)]
 
 
 def check_origin(request: Request) -> None:

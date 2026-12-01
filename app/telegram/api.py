@@ -1,17 +1,19 @@
 import json
 from functools import cached_property
 from http.client import HTTPException
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from app.settings import settings
 
 
 class TelegramError(Exception):
-    def __init__(self, code: int | None = None, retry_after: int | None = None):
+    def __init__(self, code: int | None = None, retry_after: int | None = None, *, unsent: bool = False):
         super().__init__(f"Telegram API error {code}" if code is not None else "Telegram API unavailable")
         self.code = code
         self.retry_after = retry_after
+        # True when the request never reached Telegram, so repeating it cannot duplicate a message.
+        self.unsent = unsent
 
     @property
     def transient(self) -> bool:
@@ -38,6 +40,10 @@ class BotAPI:
                 except (ValueError, OSError, HTTPException):
                     payload = {}
             raise response_error(payload, exc.code) from None
+        except URLError:
+            # urllib wraps only failures to connect or to send the request: DNS, refused connection,
+            # connect timeout or TLS. Errors while reading the response are raised unwrapped.
+            raise TelegramError(unsent=True) from None
         except (OSError, HTTPException, ValueError):
             raise TelegramError() from None
         if not isinstance(payload, dict) or payload.get("ok") is not True:

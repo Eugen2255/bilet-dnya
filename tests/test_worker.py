@@ -160,11 +160,13 @@ class WorkerTests(unittest.TestCase):
             SELECT id FROM assignments WHERE course_id = %s AND day = %s ORDER BY id
         """, (COURSE, DAY)).fetchall()
         self.assertEqual(len(assignments), 2)
+        # Both answers arrive before the cutoff. The second is graded after it, so it counts as a response only.
         for i, assignment in enumerate(assignments):
             self.db.execute("""
-                INSERT INTO attempts (assignment_id, telegram_update_id, body, status, result, graded_at)
-                VALUES (%s, %s, 'Пример', 'graded', jsonb_build_object('score', %s::int), %s)
-            """, (assignment["id"], 900000000030 + i, 4 - i * 3, EVENING + timedelta(seconds=i)))
+                INSERT INTO attempts (assignment_id, telegram_update_id, body, status, result, submitted_at, graded_at)
+                VALUES (%s, %s, 'Пример', 'graded', jsonb_build_object('score', %s::int), %s, %s)
+            """, (assignment["id"], 900000000030 + i, 4 - i * 3, EVENING - timedelta(minutes=1),
+                  EVENING + timedelta(seconds=i)))
 
         self.make_due("digest")
         digest = claim_job(self.db, ("digest",), 30)
@@ -173,7 +175,7 @@ class WorkerTests(unittest.TestCase):
             SELECT summary FROM group_days WHERE course_id = %s AND day = %s
         """, (COURSE, DAY)).fetchone()["summary"]
         self.assertEqual(summary, {
-            "asOf": EVENING.isoformat(), "active": 2, "responded": 1, "graded": 1, "meanScore": 4.0,
+            "asOf": EVENING.isoformat(), "active": 2, "responded": 2, "graded": 1, "meanScore": 4.0,
             "weakTickets": [], "topics": [], "rating": [],
         })
         deliveries = self.db.execute("""
