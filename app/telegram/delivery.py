@@ -169,7 +169,7 @@ def format_digest(summary: dict, consenting: set[str], note: str = "") -> str:
 def grade_message(cursor: Cursor, attempt_id: UUID, expected_status: str | None) -> Outbound | None:
     row = cursor.execute("""
         SELECT p.status, COALESCE(appeal.result, p.result) AS result, p.body IS NOT NULL AS can_retry,
-            u.dm_chat_id, t.ordinal, m.role, p.graded_at, appeal.state AS appeal_state,
+            u.dm_chat_id, t.ordinal, m.role, p.graded_at, p.delivered_at, appeal.state AS appeal_state,
             r.answer, r.points, r.source_status, r.state AS rubric_state, statement_timestamp() AS read_at,
             a.member_id, a.day, CASE WHEN c.state = 'active' AND a.day < c.exam_date
                 AND a.day = (statement_timestamp() AT TIME ZONE c.timezone)::date THEN c.id END AS practice_course_id
@@ -202,6 +202,10 @@ def grade_message(cursor: Cursor, attempt_id: UUID, expected_status: str | None)
         buttons = []
         if row["role"] == "student" and row["practice_course_id"] is not None:
             complete, navigation = grade_navigation(cursor, row, attempt_id)
+            if complete and row["delivered_at"] is not None:
+                # The grade already reached the student with the completion. An appeal result or /today
+                # does not repeat it. A recovery after a failed first delivery still shows it once.
+                complete, navigation = False, None
             if complete:
                 sections.append("На сегодня всё.")
             if navigation:
@@ -244,7 +248,7 @@ def grade_navigation(cursor: Cursor, row: dict, attempt_id: UUID) -> tuple[bool,
     # No answerable ticket is left. Tickets revoked by complaints wait for review and do not block completion.
     answered = [ticket for ticket in portion if ticket["attempt_id"] is not None]
     if answered:
-        # Attach completion once, including when /today recovers several grades.
+        # Attach completion to the latest answer only, including when /today recovers several grades.
         latest = max(answered, key=lambda ticket: (ticket["submitted_at"], ticket["attempt_id"]))
         if latest["attempt_id"] == attempt_id:
             return True, mini_app_button(course_id=course_id)

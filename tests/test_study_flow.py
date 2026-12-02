@@ -291,9 +291,57 @@ class StudyFlowTests(unittest.TestCase):
         self.assertEqual(map_button["text"], "Моя карта")
         self.assertEqual(parse_qs(urlsplit(map_button["web_app"]["url"]).query),
                          {"theme": ["light"], "course": [str(COURSE)]})
+        # The completion reached the student, so /today recovers the grades without repeating it.
+        offset = len(self.bot.messages)
+        self.message(STUDENT_CHAT, "/today")
+        recovered = self.bot.messages[offset:]
+        self.assertEqual(sum("Оценка" in msg["text"] for msg in recovered), 2)
+        self.assertEqual(sum("На сегодня всё" in msg["text"] for msg in recovered), 0)
+        # When the last grade was never delivered, recovering it shows the completion once.
+        self.db.execute("""
+            UPDATE attempts SET delivered_at = NULL WHERE id = (
+                SELECT p.id FROM attempts AS p JOIN assignments AS a ON a.id = p.assignment_id
+                WHERE a.course_id = %s AND a.day = %s ORDER BY p.submitted_at DESC, p.id DESC LIMIT 1
+            )
+        """, (COURSE, self.day))
         offset = len(self.bot.messages)
         self.message(STUDENT_CHAT, "/today")
         self.assertEqual(sum("На сегодня всё" in msg["text"] for msg in self.bot.messages[offset:]), 1)
+
+    def test_today_without_tickets_explains_and_recovers_only_a_recent_grade(self):
+        # No group day today, so the student has no tickets. Yesterday's answer was graded an hour ago.
+        self.db.execute("DELETE FROM group_days WHERE id = %s", (self.group_day,))
+        yesterday = self.day - timedelta(days=1)
+        self.addCleanup(self.db.execute, "DELETE FROM assignments WHERE course_id = %s AND day = %s",
+                        (COURSE, yesterday))
+        attempt = self.db.execute("""
+            WITH assignment AS (
+                INSERT INTO assignments (course_id, group_id, member_id, day, ticket_id, rubric_id, kind, state)
+                SELECT c.id, c.group_id, m.id, %s, t.id, t.approved_rubric_id, 'daily', 'answered'
+                FROM courses AS c JOIN tickets AS t ON t.course_id = c.id
+                JOIN memberships AS m ON m.group_id = c.group_id AND m.user_id = %s
+                WHERE c.id = %s AND t.ordinal = 1 RETURNING id
+            )
+            INSERT INTO attempts (assignment_id, telegram_update_id, body, status, result, submitted_at, graded_at)
+            SELECT id, %s, 'Вчерашний ответ', 'graded', %s, now() - interval '2 hours', now() - interval '1 hour'
+            FROM assignment RETURNING id
+        """, (yesterday, STUDENT, COURSE, next(self.sequence),
+              Jsonb({"score": 4, "coveredIds": ["p1", "p2"], "missingIds": ["p3"], "errors": [],
+                     "feedback": "Разбор"}))).fetchone()["id"]
+
+        self.message(STUDENT_CHAT, "/today")
+        texts = [message["text"] for message in self.bot.messages]
+        self.assertIn("На сегодня пока нет доступных билетов. Последний результат пришлю отдельным сообщением.",
+                      texts)
+        self.assertTrue(any("Оценка 4/5" in text for text in texts))
+
+        # Once the appeal window has passed, the old grade stays in the Mini App.
+        self.db.execute("UPDATE attempts SET submitted_at = now() - interval '3 days', "
+                        "graded_at = now() - interval '3 days' WHERE id = %s", (attempt,))
+        offset = len(self.bot.messages)
+        self.message(STUDENT_CHAT, "/today")
+        self.assertEqual([message["text"] for message in self.bot.messages[offset:]],
+                         ["На сегодня пока нет доступных билетов."])
 
     def test_expired_post_and_group_summary(self):
         self.scheduled("deliver_morning", expired=True)

@@ -9,7 +9,7 @@ from psycopg.types.json import Jsonb
 from app.practice import ensure_portion
 from app.privacy import confirm_deletion, request_deletion
 from app.queue import enqueue_delivery
-from app.reviews import report_rubric, request_appeal
+from app.reviews import APPEAL_WINDOW, report_rubric, request_appeal
 from app.settings import settings
 from app.telegram.onboarding import mini_app_button, reply
 
@@ -133,16 +133,20 @@ def show_today(
     ready = [row["attempt_id"] for row in assignments if row["attempt_status"] in {"graded", "failed"}]
     if any(row["rubric_state"] == "revoked" and row["attempt_id"] is None for row in assignments):
         forecasts.append("Эталон одного из билетов проверяет преподаватель.")
+    recovered = False
     if not assignments and group_id is None:
+        # Without tickets today, /today still recovers a recent result while it can be appealed.
+        # Older results stay in the Mini App, so the student is not sent a weeks-old grade.
         previous = cursor.execute("""
             SELECT p.id FROM attempts AS p JOIN assignments AS a ON a.id = p.assignment_id
             JOIN memberships AS m ON m.id = a.member_id JOIN users AS u ON u.id = m.user_id
             WHERE u.telegram_user_id = %s AND u.dm_chat_id = %s AND m.state = 'active'
                 AND p.status IN ('graded', 'failed')
+                AND COALESCE(p.graded_at, p.submitted_at) >= statement_timestamp() - %s
             ORDER BY p.submitted_at DESC, p.id DESC LIMIT 1
-        """, (user_id, chat_id)).fetchone()
+        """, (user_id, chat_id, APPEAL_WINDOW)).fetchone()
         if previous:
-            ready = [previous["id"]]
+            ready, recovered = [previous["id"]], True
     for attempt_id in ready:
         enqueue_delivery(cursor, f"today_grade:{update_id}:{attempt_id}", "deliver_grade",
                          {"attemptId": str(attempt_id)})
@@ -151,13 +155,12 @@ def show_today(
     if open_tickets:
         reply(cursor, update_id, chat_id, "\n\n".join(["Выберите билет."] + forecasts),
               portion_markup(open_tickets), slot="today", courses=shown)
-    elif (not ready and group_id is None) or forecasts:
+    elif ((not ready or recovered) and group_id is None) or forecasts:
         waiting = any(row["attempt_status"] == "submitted" for row in assignments)
-        reply(cursor, update_id, chat_id,
-              "\n\n".join([
-                  "Ответ принят, проверяем." if waiting else "На сегодня пока нет доступных билетов.",
-                  *forecasts,
-              ]), slot="today", courses=shown)
+        status = "Ответ принят, проверяем." if waiting else "На сегодня пока нет доступных билетов."
+        if recovered:
+            status += " Последний результат пришлю отдельным сообщением."
+        reply(cursor, update_id, chat_id, "\n\n".join([status, *forecasts]), slot="today", courses=shown)
 
 
 def prompt_receipt_pending(cursor: Cursor, event: StudyEvent, received_at: datetime) -> bool:

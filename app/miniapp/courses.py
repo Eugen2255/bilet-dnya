@@ -146,6 +146,21 @@ def remaining_days(course: dict) -> int:
     return days
 
 
+def open_until_evening(db: Connection, course: dict) -> bool:
+    """Whether today's teaching day was opened and its evening snapshot is still ahead.
+
+    A course paused after the morning post can then resume on its last teaching day: students practice
+    and the evening digest runs, although no later teaching day remains.
+    """
+    zone = validate_schedule(course, complete=True)
+    now = datetime.now(timezone.utc)
+    today = now.astimezone(zone).date()
+    window = day_window(course, today, zone)
+    return window is not None and now < window.evening and db.execute("""
+        SELECT EXISTS (SELECT FROM group_days WHERE course_id = %s AND day = %s) AS opened
+    """, (course["id"], today)).fetchone()["opened"]
+
+
 def first_publication(course: dict, start: datetime) -> datetime | None:
     zone = ZoneInfo(course["timezone"])
     from_day = start.astimezone(zone).date()
@@ -244,7 +259,7 @@ def set_paused(db: Connection, user_id: UUID, course_id: UUID, pause: bool) -> d
             return {"status": state}
         if course["state"] != before:
             raise ApiError("STATE_CONFLICT", "Операция недоступна в текущем состоянии курса.", 409)
-        if not pause:
+        if not pause and not open_until_evening(db, course):
             remaining_days(course)
         db.execute("UPDATE courses SET state = %s WHERE id = %s", (state, course_id))
     return {"status": state}

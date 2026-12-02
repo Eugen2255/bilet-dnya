@@ -1,6 +1,7 @@
 import os
 import unittest
 from datetime import date, datetime, time, timedelta, timezone
+from unittest.mock import patch
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -8,6 +9,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from app.miniapp.courses import save_schedule, set_paused
+from app.miniapp.errors import ApiError
 from app.queue import claim_job
 from app.schedule import handle_schedule_job, local_time_utc, schedule_courses
 from app.worker import run_step
@@ -49,6 +51,17 @@ class MainLoopStepTests(unittest.TestCase):
         with self.assertRaises(psycopg.OperationalError):
             run_step("Scheduling", offline)
         self.assertTrue(run_step("Scheduling", lambda: None))
+
+    def test_one_off_database_conflicts_retry_the_schedule_job(self):
+        # psycopg raises these as OperationalError subclasses. They reach the reconnect handler, so the schedule
+        # job keeps its lease and runs again when it expires instead of being marked failed.
+        for error in (psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure,
+                      psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled):
+            def conflict():
+                raise error("conflict")
+
+            with self.subTest(error.__name__), self.assertRaises(error):
+                run_step("Schedule job", conflict)
 
 
 @unittest.skipUnless(os.getenv("BILET_TEST_DATABASE_URL"), "Requires a seeded test PostgreSQL")
@@ -137,6 +150,31 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(handle_schedule_job(self.db, job, moved), "done")
             opened = self.db.execute("SELECT result FROM jobs WHERE id = %s", (morning_id,)).fetchone()["result"]
             self.assertIn("groupDayId", opened)
+
+    def test_resume_on_the_last_teaching_day_after_the_morning_post(self):
+        def frozen(at):
+            class Frozen(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return at if tz is None else at.astimezone(tz)
+
+            return patch("app.miniapp.courses.datetime", Frozen)
+
+        noon = MORNING + timedelta(hours=3)
+        with self.db.transaction(force_rollback=True):
+            # DAY is the last teaching day: the exam is the next day.
+            self.db.execute("UPDATE courses SET exam_date = %s WHERE id = %s", (DAY + timedelta(days=1), COURSE))
+            with frozen(noon):
+                self.assertEqual(set_paused(self.db, ORGANIZER, COURSE, True), {"status": "paused"})
+                # The day was never opened, so there is nothing left to resume.
+                with self.assertRaises(ApiError):
+                    set_paused(self.db, ORGANIZER, COURSE, False)
+            self.db.execute("INSERT INTO group_days (course_id, day, state) VALUES (%s, %s, 'open')", (COURSE, DAY))
+            with frozen(EVENING + timedelta(minutes=1)), self.assertRaises(ApiError):
+                set_paused(self.db, ORGANIZER, COURSE, False)
+            # The morning post went out and the evening snapshot is still ahead.
+            with frozen(noon):
+                self.assertEqual(set_paused(self.db, ORGANIZER, COURSE, False), {"status": "active"})
 
     def test_digest_while_paused_saves_snapshot_without_publication(self):
         with self.db.transaction(force_rollback=True):
