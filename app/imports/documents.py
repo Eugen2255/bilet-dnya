@@ -219,7 +219,8 @@ def docx_list_properties(root: Element, numbering: Element, styles: Element) -> 
             override = instance.find(f"{W}lvlOverride[@{W}ilvl='{depth}']/{W}lvl")
             if override is not None:
                 level = override
-        if level is not None and docx_value(level, "w:numFmt") == "none":
+        list_format = docx_value(level, "w:numFmt") if level is not None else None
+        if list_format == "none":
             continue
         indent = docx_indent(props)
         level_props = level.find(W + "pPr") if level is not None else None
@@ -227,7 +228,7 @@ def docx_list_properties(root: Element, numbering: Element, styles: Element) -> 
             indent = docx_indent(level_props) if level_props is not None else None
         if indent is None:
             indent = style_indent
-        members[paragraph] = {"depth": int(depth), "indent": indent}
+        members[paragraph] = {"depth": int(depth), "indent": indent, "format": list_format}
     return members
 
 

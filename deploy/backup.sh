@@ -20,7 +20,7 @@ compose() {
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 work=$(mktemp -d "$root/.bilet-XXXXXX")
 trap 'rm -f "$work/db.dump" "$work/settings.json"; rmdir "$work" 2>/dev/null || true' EXIT
-compose exec -T db sh -ec 'exec pg_dump -Fc --no-owner --no-privileges -U "$POSTGRES_USER" "$POSTGRES_DB"' > "$work/db.dump"
+compose exec -T -e TZ=UTC db sh -ec 'exec pg_dump -Fc --no-owner --no-privileges -U "$POSTGRES_USER" "$POSTGRES_DB"' > "$work/db.dump"
 compose exec -T db pg_restore --list < "$work/db.dump" > /dev/null
 compose run --rm --no-deps -T worker python -c 'import json, os; keys = ("MODEL_PRIMARY_ID", "MODEL_REVIEW_ID", "MODEL_FALLBACK_ID"); print(json.dumps({key: os.getenv(key, "") for key in keys}))' > "$work/settings.json"
 mv -T "$work" "$root/bilet-$stamp.backup"

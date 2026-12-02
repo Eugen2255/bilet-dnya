@@ -10,8 +10,10 @@ from psycopg.rows import dict_row
 
 from app.miniapp.courses import save_schedule, set_paused
 from app.miniapp.errors import ApiError
+from app.privacy import erase_user
+from app.progress import snapshot
 from app.queue import claim_job
-from app.schedule import handle_schedule_job, local_time_utc, schedule_courses
+from app.schedule import handle_schedule_job, local_time_utc, save_digest, schedule_courses
 from app.worker import run_step
 
 
@@ -191,6 +193,54 @@ class WorkerTests(unittest.TestCase):
             self.assertIsNone(self.db.execute("""
                 SELECT 1 FROM jobs WHERE type = 'deliver_digest' AND payload->>'courseId' = %s
             """, (str(COURSE),)).fetchone())
+
+    def test_user_erasure_waits_for_snapshot_and_scrubs_persisted_rating(self):
+        day = DAY + timedelta(days=3)
+        cutoff = EVENING + timedelta(days=3)
+        course = self.db.execute("SELECT * FROM courses WHERE id = %s", (COURSE,)).fetchone()
+        user = self.db.execute("""
+            INSERT INTO users (telegram_user_id) VALUES (900000000096) RETURNING id
+        """).fetchone()["id"]
+        self.addCleanup(self.db.execute, "DELETE FROM users WHERE id = %s", (user,))
+        self.addCleanup(self.db.execute, "DELETE FROM group_days WHERE course_id = %s AND day = %s", (COURSE, day))
+        member = self.db.execute("""
+            INSERT INTO memberships (group_id, user_id, role, alias, rank_opt_in)
+            VALUES (%s, %s, 'student', 'Удаляемый участник', true) RETURNING id
+        """, (GROUP, user)).fetchone()["id"]
+        assignment = self.db.execute("""
+            INSERT INTO assignments (course_id, group_id, member_id, day, ticket_id, rubric_id, kind, state)
+            SELECT course_id, %s, %s, %s, id, approved_rubric_id, 'daily', 'answered'
+            FROM tickets WHERE course_id = %s AND approved_rubric_id IS NOT NULL ORDER BY ordinal LIMIT 1
+            RETURNING id
+        """, (GROUP, member, day, COURSE)).fetchone()["id"]
+        self.db.execute("""
+            INSERT INTO attempts (assignment_id, telegram_update_id, body, status, result, submitted_at, graded_at)
+            VALUES (%s, 900000000096, 'Пример', 'graded', '{"score": 4}', %s, %s)
+        """, (assignment, cutoff - timedelta(minutes=1), cutoff))
+
+        with psycopg.connect(self.url, autocommit=True, row_factory=dict_row) as other:
+            def snapshot_during_erasure(cursor, course, day, cutoff):
+                summary = snapshot(cursor, course, day, cutoff)
+                self.assertIn(str(member), {entry["memberId"] for entry in summary["rating"]})
+                # This attempt happens after the rating was read and before group_days is written.
+                with self.assertRaises(psycopg.errors.LockNotAvailable), other.transaction(), other.cursor() as erasing:
+                    erasing.execute("SET LOCAL lock_timeout = '100ms'")
+                    erase_user(erasing, user)
+                return summary
+
+            with (
+                self.db.transaction(),
+                self.db.cursor() as cursor,
+                patch("app.schedule.snapshot", snapshot_during_erasure),
+            ):
+                save_digest(cursor, course, day, cutoff, expires=None)
+            with other.transaction(), other.cursor() as cursor:
+                self.assertTrue(erase_user(cursor, user))
+
+        summary = self.db.execute("""
+            SELECT summary FROM group_days WHERE course_id = %s AND day = %s
+        """, (COURSE, day)).fetchone()["summary"]
+        self.assertNotIn(str(member), {entry["memberId"] for entry in summary["rating"]})
 
     def test_daily_run_leases_delivery_and_cutoff(self):
         extra_user = self.db.execute("""

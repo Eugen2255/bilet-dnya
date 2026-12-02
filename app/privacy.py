@@ -16,6 +16,14 @@ def lock_account(cursor: Cursor, telegram_id: int) -> None:
     cursor.execute("SELECT pg_advisory_xact_lock(-%s::bigint)", (telegram_id,))
 
 
+def lock_digest_ratings(cursor: Cursor, *, shared: bool = False) -> None:
+    """Keep digest snapshots and account deletion ordered through their commits."""
+    if shared:
+        cursor.execute("SELECT pg_advisory_xact_lock_shared(76152401, 1)")
+    else:
+        cursor.execute("SELECT pg_advisory_xact_lock(76152401, 1)")
+
+
 def open_ledger(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=5)
@@ -120,6 +128,7 @@ def erase_user(cursor: Cursor, user_id: UUID) -> bool:
           telegram_id, str(user["dm_chat_id"] or telegram_id), user_id))
     cursor.execute("DELETE FROM telegram_send_limits WHERE chat_id IN (%s, %s)",
                    (user["telegram_user_id"], user["dm_chat_id"]))
+    lock_digest_ratings(cursor)
     cursor.execute("""
         UPDATE group_days AS day SET summary = jsonb_set(day.summary, '{rating}', (
             SELECT COALESCE(jsonb_agg(ranked.entry ORDER BY ranked.position), '[]'::jsonb)

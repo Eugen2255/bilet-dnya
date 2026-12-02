@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -64,7 +65,10 @@ class Grader:
             fallback=ChatClient.from_env("MODEL_FALLBACK") if fallback_enabled else None,
         )
 
-    def grade(self, question: str, reference: str, points: list[RubricPoint], answer: str) -> Grade:
+    def grade(
+        self, question: str, reference: str, points: list[RubricPoint], answer: str, *,
+        can_use_fallback: Callable[[], bool] | None = None,
+    ) -> Grade:
         ids = {point.id for point in points}
         if len(ids) != len(points) or not 3 <= len(points) <= 5:
             raise ModelError("INVALID_RUBRIC", retryable=False)
@@ -80,7 +84,7 @@ class Grader:
         try:
             return self._evaluate(self.primary, messages, ids)
         except ModelError as primary_error:
-            if self.fallback is None:
+            if self.fallback is None or (can_use_fallback is not None and not can_use_fallback()):
                 raise
             try:
                 return self._evaluate(self.fallback, messages, ids)

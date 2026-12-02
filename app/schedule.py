@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 
 from app.ai.digest import PUBLICATION_BUDGET, enqueue_digest
 from app.practice import ensure_portion, issue_repeat, start_repeat
+from app.privacy import lock_digest_ratings
 from app.progress import snapshot
 from app.queue import Job, enqueue_delivery
 
@@ -238,6 +239,7 @@ def open_day(cursor: Cursor, course: dict, day: date, expires: datetime) -> dict
 def save_digest(
     cursor: Cursor, course: dict, day: date, cutoff: datetime, expires: datetime | None, *, use_model: bool = False,
 ) -> dict:
+    lock_digest_ratings(cursor, shared=True)
     summary = snapshot(cursor, course, day, cutoff)
     row = cursor.execute("""
         INSERT INTO group_days (course_id, day, state, summary) VALUES (%s, %s, 'summarized', %s)

@@ -333,6 +333,36 @@ class ImportFormatTests(unittest.TestCase):
         self.assertEqual([question["text"] for question in questions],
                          ["Первый вопрос? 1) первый пункт 2) второй пункт", "Второй вопрос?"])
 
+    def test_first_typed_number_keeps_native_question_boundaries_and_subpoints(self):
+        def paragraph(text, level=None):
+            props = (f'<w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+                     if level is not None else "")
+            return f"<w:p>{props}<w:r><w:t>{text}</w:t></w:r></w:p>"
+
+        body = (paragraph("5. Что такое ключ?") + paragraph("Уточните ограничения.", 1)
+                + paragraph("Что такое индекс?", 0) + paragraph("Приведите пример.", 1)
+                + paragraph("Что такое транзакция?", 0) + paragraph("8. Как устроена блокировка?"))
+        for numbering_format in ("decimal", "bullet"):
+            with self.subTest(numbering_format=numbering_format):
+                numbers = f"""
+                    <w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="multilevel"/>
+                        <w:lvl w:ilvl="0"><w:numFmt w:val="{numbering_format}"/></w:lvl>
+                        <w:lvl w:ilvl="1"><w:numFmt w:val="bullet"/></w:lvl>
+                    </w:abstractNum>
+                    <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+                """
+                filename = "questions.docx"
+                pages = self.extract(filename, docx_text(body, numbering=numbers))
+                questions, warnings, used = draft_document_questions(pages, filename)
+                self.assertEqual(questions, [
+                    {"ordinal": 1, "text": "Что такое ключ? • Уточните ограничения."},
+                    {"ordinal": 2, "text": "Что такое индекс? • Приведите пример."},
+                    {"ordinal": 3, "text": "Что такое транзакция?"},
+                    {"ordinal": 4, "text": "Как устроена блокировка?"},
+                ])
+                self.assertFalse(warnings)
+                self.assertFalse(used)
+
     def test_docx_page_limit_counts_paragraph_page_breaks(self):
         def document(paragraph, count, styles="", tail=""):
             return docx_text("".join(paragraph.format(i=i) for i in range(1, count + 1)) + tail, styles=styles)
@@ -389,6 +419,9 @@ class ImportFormatTests(unittest.TestCase):
                 <w:r><w:t>Подпункт</w:t></w:r>
             </w:p>
             <w:p><w:r><w:t>2. Второй вопрос?</w:t></w:r></w:p>
+            <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+                <w:r><w:t>Третий вопрос?</w:t></w:r>
+            </w:p>
         """
         numbers = """
             <w:abstractNum w:abstractNumId="0">
@@ -402,6 +435,7 @@ class ImportFormatTests(unittest.TestCase):
         self.assertEqual(questions, [
             {"ordinal": 1, "text": "Первый вопрос? Подпункт"},
             {"ordinal": 2, "text": "Второй вопрос?"},
+            {"ordinal": 3, "text": "Третий вопрос?"},
         ])
 
 

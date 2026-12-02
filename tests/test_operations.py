@@ -3,6 +3,7 @@ import os
 import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from itertools import count
 from pathlib import Path
@@ -19,7 +20,7 @@ from psycopg.types.json import Jsonb
 from app.ai.grading import Grader
 from app.main import app
 from app.operations import metrics, purge_expired, replay_restored
-from app.privacy import ledger_status
+from app.privacy import ledger_status, open_ledger
 from app.queue import claim_job, enqueue_delivery
 from app.telegram.jobs import handle_reply_job, handle_update_job
 from app.telegram.study import portion_markup
@@ -147,6 +148,35 @@ class OperationsTests(unittest.TestCase):
         self.assertEqual(replay_restored(self.db, self.ledger), 0)
         self.member(first)
         self.assertEqual(replay_restored(self.db, self.ledger), 0)
+
+    def test_restore_marks_only_pending_grades_and_appeals_for_silent_completion(self):
+        jobs = {
+            "grade": ("grade", "queued"),
+            "appeal": ("appeal", "running"),
+            "finished": ("grade", "done"),
+            "delivery": ("deliver_grade", "queued"),
+        }
+        keys = [f"restored_test:{key}" for key in jobs]
+        self.addCleanup(self.db.execute, "DELETE FROM jobs WHERE key = ANY (%s)", (keys,))
+        with closing(open_ledger(self.ledger)):
+            pass
+        for name, (kind, state) in jobs.items():
+            self.db.execute("""
+                INSERT INTO jobs (key, type, state, lease_until, payload)
+                VALUES (%s, %s, %s, %s, %s)
+            """, (f"restored_test:{name}", kind, state, self.now if state == "running" else None,
+                  Jsonb({"attemptId": name})))
+
+        for _ in range(2):
+            self.assertEqual(replay_restored(self.db, self.ledger), 0)
+        rows = {row["key"].split(":")[1]: (row["state"], row["payload"]) for row in self.db.execute(
+            "SELECT key, state, payload FROM jobs WHERE key = ANY (%s)", (keys,)).fetchall()}
+        self.assertEqual(rows, {
+            "grade": ("queued", {"attemptId": "grade", "suppressDelivery": True}),
+            "appeal": ("running", {"attemptId": "appeal", "suppressDelivery": True}),
+            "finished": ("done", {"attemptId": "finished"}),
+            "delivery": ("done", {}),
+        })
 
     def test_retention_and_explicit_course_delete(self):
         chat = STUDENTS[0]

@@ -47,6 +47,17 @@ class GradingTests(unittest.TestCase):
         result = self.grade(model, fallback)
         self.assertEqual((result.model, result.result["score"]), ("backup", 3))
 
+    def test_unavailable_attempt_keeps_primary_error_without_calling_fallback(self):
+        error = ModelError("MODEL_HTTP_429", retry_after=25)
+        fallback = MagicMock()
+        can_use_fallback = MagicMock(return_value=False)
+        with self.assertRaises(ModelError) as failed:
+            Grader(FakeModel(error), fallback).grade("Вопрос", "Эталон", POINTS, "Ответ",
+                                                     can_use_fallback=can_use_fallback)
+        self.assertIs(failed.exception, error)
+        can_use_fallback.assert_called_once_with()
+        fallback.complete.assert_not_called()
+
     def test_chat_client_sends_only_completion_payload(self):
         endpoint = "https://test.invalid/api/chat/completions"
         client = ChatClient(endpoint, "model-id", "test-key")

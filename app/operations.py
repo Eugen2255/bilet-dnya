@@ -157,6 +157,12 @@ def replay_restored(connection: Connection, path: Path) -> int:
             UPDATE jobs SET state = 'done', lease_until = NULL, payload = '{}'::jsonb, result = NULL
             WHERE state IN ('queued', 'running') AND (type LIKE 'telegram_%%' OR type LIKE 'deliver_%%')
         """)
+        # A grading job unfinished in the dump may already have notified the student before cutover.
+        cursor.execute("""
+            UPDATE jobs SET payload = payload || '{"suppressDelivery": true}'::jsonb
+            WHERE state IN ('queued', 'running') AND type IN ('grade', 'appeal')
+                AND jsonb_typeof(payload) = 'object'
+        """)
         cursor.execute("DELETE FROM web_sessions")
         cursor.execute("DELETE FROM web_rate_limits")
         cursor.execute("DELETE FROM deletion_requests")

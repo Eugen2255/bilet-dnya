@@ -1,4 +1,6 @@
+from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from uuid import UUID
 
 from psycopg import Connection
@@ -49,7 +51,9 @@ def handle_grade_job(
     if attempt_id is None:
         error = ModelError("INVALID_GRADE_JOB", retryable=False)
     elif attempt and attempt["body"] is not None and attempt["result"] is None:
-        grade, error = _evaluate_attempt(grader, attempt, job["tries"])
+        grade, error = _evaluate_attempt(
+            grader, attempt, job["tries"], partial(_can_use_fallback, connection, job_id, lease_until, attempt_id),
+        )
 
     return _finish(connection, job_id, lease_until, attempt_id, grade, error)
 
@@ -77,14 +81,13 @@ def handle_appeal_job(connection: Connection, job_id: UUID, lease_until: datetim
         """, (attempt_id,)).fetchone()
 
     grade = error = None
-    if attempt is not None and attempt["body"] is not None:
-        grade, error = _evaluate_attempt(reviewer, attempt, job["tries"])
+    if attempt_id is not None and attempt is not None and attempt["body"] is not None:
+        grade, error = _evaluate_attempt(
+            reviewer, attempt, job["tries"], partial(_can_use_fallback, connection, job_id, lease_until, attempt_id),
+        )
 
     with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
-        current = cursor.execute("""
-            SELECT tries FROM jobs WHERE id = %s AND state = 'running' AND lease_until = %s
-                AND lease_until > clock_timestamp() FOR UPDATE
-        """, (job_id, lease_until)).fetchone()
+        current = _lock_current_job(cursor, job_id, lease_until)
         if current is None:
             return "lease_lost"
         if attempt_id is None:
@@ -120,16 +123,34 @@ def handle_appeal_job(connection: Connection, job_id: UUID, lease_until: datetim
                     reviewed_at = clock_timestamp() WHERE attempt_id = %s
             """, (Jsonb(grade.result), grade.model, grade.prompt_version, attempt_id))
             _update_job(cursor, job_id, "done", {"attemptId": str(attempt_id)})
-        enqueue_delivery(cursor, f"deliver_appeal:{attempt_id}", "deliver_grade", {"attemptId": str(attempt_id)})
+        if current["should_deliver"]:
+            enqueue_delivery(cursor, f"deliver_appeal:{attempt_id}", "deliver_grade", {"attemptId": str(attempt_id)})
         return "failed" if error is not None else "done"
 
 
-def _evaluate_attempt(grader: Grader, attempt: dict, tries: int) -> tuple[Grade | None, ModelError | None]:
+def _can_use_fallback(connection: Connection, job_id: UUID, lease_until: datetime, attempt_id: UUID) -> bool:
+    # The primary request may have outlived deletion, retention, or the worker's lease.
+    with connection.transaction(), connection.cursor() as cursor:
+        return cursor.execute("""
+            SELECT 1 FROM jobs AS j, attempts AS p
+            WHERE j.id = %s AND j.state = 'running' AND j.lease_until = %s
+                AND j.lease_until > clock_timestamp() AND p.id = %s AND p.body IS NOT NULL
+                AND ((j.type = 'grade' AND p.status = 'submitted' AND p.result IS NULL) OR
+                     (j.type = 'appeal' AND p.status = 'graded' AND EXISTS (
+                         SELECT 1 FROM appeals AS a WHERE a.attempt_id = p.id AND a.state = 'queued'
+                     )))
+        """, (job_id, lease_until, attempt_id)).fetchone() is not None
+
+
+def _evaluate_attempt(
+    grader: Grader, attempt: dict, tries: int, can_use_fallback: Callable[[], bool],
+) -> tuple[Grade | None, ModelError | None]:
     try:
         if tries > len(RETRY_DELAYS) + 1:
             raise ModelError("GRADE_ATTEMPTS_EXHAUSTED", retryable=False)
         points = POINTS.validate_python(attempt["points"])
-        return grader.grade(attempt["question"], attempt["answer"], points, attempt["body"]), None
+        return grader.grade(attempt["question"], attempt["answer"], points, attempt["body"],
+                            can_use_fallback=can_use_fallback), None
     except ValidationError:
         return None, ModelError("INVALID_RUBRIC", retryable=False)
     except ModelError as error:
@@ -156,12 +177,7 @@ def _finish(
     error: ModelError | None,
 ) -> str:
     with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
-        job = cursor.execute("""
-            SELECT tries FROM jobs
-            WHERE id = %s AND state = 'running' AND lease_until = %s
-                AND lease_until > clock_timestamp()
-            FOR UPDATE
-        """, (job_id, lease_until)).fetchone()
+        job = _lock_current_job(cursor, job_id, lease_until)
         if job is None:
             return "lease_lost"
 
@@ -181,7 +197,8 @@ def _finish(
                 return "queued"
             if attempt_id is not None:
                 cursor.execute("UPDATE attempts SET status = 'failed' WHERE id = %s", (attempt_id,))
-                _enqueue_delivery(cursor, job_id, lease_until, attempt_id, "failed")
+                if job["should_deliver"]:
+                    _enqueue_delivery(cursor, job_id, lease_until, attempt_id, "failed")
             _update_job(cursor, job_id, "failed", {"error": error.code})
             return "failed"
 
@@ -195,9 +212,18 @@ def _finish(
         """, (Jsonb(grade.result), grade.model, grade.prompt_version, attempt_id))
         if grade.result["score"] < 3:
             remember_weak_attempt(cursor, attempt_id)
-        _enqueue_delivery(cursor, job_id, lease_until, attempt_id, "graded")
+        if job["should_deliver"]:
+            _enqueue_delivery(cursor, job_id, lease_until, attempt_id, "graded")
         _update_job(cursor, job_id, "done", {"attemptId": str(attempt_id)})
         return "done"
+
+
+def _lock_current_job(cursor, job_id: UUID, lease_until: datetime) -> dict | None:
+    return cursor.execute("""
+        SELECT tries, payload->'suppressDelivery' IS DISTINCT FROM 'true'::jsonb AS should_deliver
+        FROM jobs WHERE id = %s AND state = 'running' AND lease_until = %s
+            AND lease_until > clock_timestamp() FOR UPDATE
+    """, (job_id, lease_until)).fetchone()
 
 
 def _update_job(cursor, job_id: UUID, state: str, result: dict, delay: int = 0) -> None:

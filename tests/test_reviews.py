@@ -12,15 +12,17 @@ from psycopg.types.json import Jsonb
 
 from app.ai.client import ModelError
 from app.ai.grading import Grader
-from app.ai.jobs import handle_appeal_job
+from app.ai.jobs import handle_appeal_job, handle_grade_job
 from app.main import app
 from app.practice import ensure_portion, issue_repeat, remember_weak_attempt
+from app.privacy import erase_user
 from app.progress import read_dashboard, snapshot
 from app.queue import claim_job
 from app.rubrics.service import list_tickets, update_rubric
 from app.schedule import save_digest
 from app.telegram.delivery import grade_message
 from app.telegram.jobs import handle_reply_job, handle_update_job
+from app.telegram.study import StudyEvent, retry_grade
 from app.telegram.webhook import Update, store_update
 from test_grading import FakeModel
 from test_miniapp import BOT_TEST_TOKEN, ORIGIN, signed_data
@@ -147,6 +149,67 @@ class ReviewTests(unittest.TestCase):
     def approve_replacement(self):
         return update_rubric(self.db, self.ticket, self.members[ADMIN], base_version=1,
                              answer="Исправленный эталон", points=POINTS, approve=True, acknowledge_unsourced=True)
+
+    def start_model_job(self, chat, kind, *, restored=False):
+        attempt = self.assignment(chat, score=4)
+        if kind == "appeal":
+            self.db.execute("INSERT INTO appeals (attempt_id, created_at) VALUES (%s, %s)", (attempt, self.now))
+        else:
+            self.db.execute("UPDATE attempts SET status = 'submitted', result = NULL, graded_at = NULL WHERE id = %s",
+                            (attempt,))
+        self.db.execute("INSERT INTO jobs (key, type, payload) VALUES (%s, %s, %s)",
+                        (f"{kind}:{attempt}", kind, Jsonb({"attemptId": str(attempt), "suppressDelivery": restored})))
+        return attempt, self.claim(kind)
+
+    def automatic_deliveries(self, attempt):
+        return self.db.execute("""
+            SELECT count(*) AS total FROM jobs WHERE type = 'deliver_grade' AND payload->>'attemptId' = %s
+        """, (str(attempt),)).fetchone()["total"]
+
+    def test_deleting_account_during_primary_prevents_fallback_for_grade_and_appeal(self):
+        for chat, kind, handler in ((STUDENTS[0], "grade", handle_grade_job), (STUDENTS[1], "appeal", handle_appeal_job)):
+            with self.subTest(kind=kind):
+                _, job = self.start_model_job(chat, kind)
+                user = self.db.execute("SELECT id FROM users WHERE telegram_user_id = %s", (chat,)).fetchone()["id"]
+
+                def delete_during_primary(_messages):
+                    with psycopg.connect(self.url, row_factory=dict_row) as deletion, deletion.cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = '2s'")
+                        self.assertTrue(erase_user(cursor, user))
+                    raise ModelError("MODEL_UNAVAILABLE")
+
+                primary = Mock(complete=Mock(side_effect=delete_during_primary))
+                fallback = Mock()
+                self.assertEqual(handler(self.db, job.id, job.lease_until, Grader(primary, fallback)), "lease_lost")
+                primary.complete.assert_called_once()
+                fallback.complete.assert_not_called()
+
+    def test_restored_jobs_store_results_without_automatic_delivery_until_explicit_retry(self):
+        chat = STUDENTS[0]
+        attempt, job = self.start_model_job(chat, "grade", restored=True)
+        failing = Grader(FakeModel(ModelError("MODEL_UNAVAILABLE", retryable=False)))
+        self.assertEqual(handle_grade_job(self.db, job.id, job.lease_until, failing), "failed")
+        self.assertEqual(self.automatic_deliveries(attempt), 0)
+
+        with self.db.transaction(), self.db.cursor() as cursor:
+            retry_grade(cursor, StudyEvent("callback", chat, chat), attempt)
+        retried = self.claim("grade")
+        self.assertEqual(retried.payload, {"attemptId": str(attempt)})
+        working = Grader(FakeModel("invalid"), FakeModel(STRONG))
+        self.assertEqual(handle_grade_job(self.db, retried.id, retried.lease_until, working), "done")
+        self.assertEqual(self.automatic_deliveries(attempt), 1)
+
+        quiet, job = self.start_model_job(STUDENTS[1], "grade", restored=True)
+        self.assertEqual(handle_grade_job(self.db, job.id, job.lease_until, working), "done")
+        self.assertEqual(self.automatic_deliveries(quiet), 0)
+        self.assertEqual(self.grade_payload(quiet)["chat_id"], STUDENTS[1])
+
+        for chat, grader, state in ((STUDENTS[2], working, "done"), (STUDENTS[3], failing, "failed")):
+            with self.subTest(appeal=state):
+                appeal, job = self.start_model_job(chat, "appeal", restored=True)
+                self.assertEqual(handle_appeal_job(self.db, job.id, job.lease_until, grader), state)
+                self.assertEqual(self.automatic_deliveries(appeal), 0)
+                self.assertEqual(self.grade_payload(appeal)["chat_id"], chat)
 
     def test_appeal_uses_assigned_version_and_updates_current_grade_only(self):
         chat = STUDENTS[0]

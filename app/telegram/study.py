@@ -305,7 +305,8 @@ def retry_grade(cursor: Cursor, event: StudyEvent, attempt_id: UUID) -> str:
     if not attempted:
         return "Проверка недоступна для повтора."
     cursor.execute("""
-        UPDATE jobs SET state = 'queued', run_at = clock_timestamp(), tries = 0, lease_until = NULL, result = NULL
+        UPDATE jobs SET state = 'queued', run_at = clock_timestamp(), tries = 0, lease_until = NULL, result = NULL,
+            payload = payload - 'suppressDelivery'
         WHERE id = %s
     """, (job["id"],))
     return "Проверка запущена повторно."
