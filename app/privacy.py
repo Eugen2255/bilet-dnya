@@ -26,10 +26,27 @@ def open_ledger(path: Path) -> sqlite3.Connection:
                 user_id TEXT PRIMARY KEY, confirmed_at INTEGER NOT NULL DEFAULT (unixepoch())
             )
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS course_deletions (
+                course_id TEXT PRIMARY KEY, confirmed_at INTEGER NOT NULL DEFAULT (unixepoch())
+            )
+        """)
     except BaseException:
         db.close()
         raise
     return db
+
+
+def ledger_status(path: Path) -> str:
+    """Report whether restoration could replay the ledger. Opens it read-only and changes nothing."""
+    if not path.is_file():
+        return "missing"
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as ledger:
+            ledger.execute("SELECT count(*) FROM deletions").fetchone()
+    except sqlite3.Error:
+        return "unreadable"
+    return "ok"
 
 
 def request_deletion(cursor: Cursor, telegram_id: int, chat_id: int) -> UUID | None:
@@ -57,6 +74,12 @@ def confirm_deletion(cursor: Cursor, token: UUID, telegram_id: int, chat_id: int
     with closing(open_ledger(ledger_path())) as ledger, ledger:
         ledger.execute("INSERT OR IGNORE INTO deletions (user_id) VALUES (?)", (str(user["id"]),))
     return erase_user(cursor, user["id"])
+
+
+def journal_course_deletion(course_id: UUID) -> None:
+    """Record an organizer's deletion outside the database, so restoring an older backup cannot revive the course."""
+    with closing(open_ledger(ledger_path())) as ledger, ledger:
+        ledger.execute("INSERT OR IGNORE INTO course_deletions (course_id) VALUES (?)", (str(course_id),))
 
 
 def erase_user(cursor: Cursor, user_id: UUID) -> bool:
@@ -119,16 +142,30 @@ def reapply_deletions(connection: Connection, path: Path, *, required: bool = Fa
         if required:
             raise FileNotFoundError("The current deletion ledger is required for restoration")
         return 0
+    # Imported here: app.operations imports this module.
+    from app.imports.service import discard_uploads, storage_path
+    from app.operations import delete_courses
+
     with closing(open_ledger(path)) as ledger:
         ids = [UUID(row[0]) for row in ledger.execute("SELECT user_id FROM deletions")]
+        course_ids = [UUID(row[0]) for row in ledger.execute("SELECT course_id FROM course_deletions")]
     erased = 0
     for user_id in ids:
         with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
             erased += erase_user(cursor, user_id)
-    return erased
+    with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
+        present = [row["id"] for row in cursor.execute("""
+            SELECT id FROM courses WHERE id = ANY (%s) ORDER BY id FOR UPDATE
+        """, (course_ids,)).fetchall()]
+        imports = delete_courses(cursor, present)
+    for import_id in imports:
+        discard_uploads(storage_path(), import_id)
+    return erased + len(present)
 
 
 def trim_ledger(path: Path) -> None:
+    # Entries must outlive the oldest backup, which is kept for seven days.
     if path.is_file():
         with closing(open_ledger(path)) as ledger, ledger:
             ledger.execute("DELETE FROM deletions WHERE confirmed_at < unixepoch() - 7 * 86400")
+            ledger.execute("DELETE FROM course_deletions WHERE confirmed_at < unixepoch() - 7 * 86400")

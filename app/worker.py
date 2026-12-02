@@ -1,6 +1,7 @@
 import logging
 import os
 import signal
+import sqlite3
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -115,10 +116,17 @@ def run_step(name: str, step, *args, **kwargs) -> bool:
 
 
 def maintain(connection, uploads: Path) -> None:
-    erased = reapply_deletions(connection, ledger_path())
+    # Live retention does not depend on the ledger, which matters only when a backup is restored.
+    # A damaged ledger must not stop answer scrubbing and course removal. Restoration still requires it.
+    try:
+        erased = reapply_deletions(connection, ledger_path())
+    except (sqlite3.Error, OSError, ValueError) as error:
+        logger.error("Deletion ledger unavailable (%s). Retention continues.", type(error).__name__)
+        erased = None
     summary = purge_expired(connection, uploads)
-    trim_ledger(ledger_path())
-    logger.info("Maintenance erased=%d scrubbed_answers=%d removed_courses=%d", erased,
+    if erased is not None:
+        trim_ledger(ledger_path())
+    logger.info("Maintenance erased=%s scrubbed_answers=%d removed_courses=%d", erased,
                 summary["scrubbed_answers"], summary["removed_courses"])
 
 

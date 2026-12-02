@@ -3,6 +3,14 @@
 }
 
 {$BILET_DOMAIN} {
+    # Telegram updates are small. The largest Mini App request is six 10 MiB uploads.
+    @webhook path /telegram/webhook
+    request_body @webhook {
+        max_size 1MiB
+    }
+    request_body {
+        max_size 64MiB
+    }
     @application path /health /app /app/* /v1/* /telegram/webhook
     handle @application {
         reverse_proxy api:8000

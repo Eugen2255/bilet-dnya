@@ -1,22 +1,26 @@
+import json
 import os
 import socket
 import unittest
 from datetime import timedelta
+from io import BytesIO
 from itertools import count
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
 import psycopg
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from app.main import app
 from app.queue import claim_job, enqueue_delivery
 from app.telegram.api import BotAPI, TelegramError
 from app.telegram.jobs import handle_reply_job, handle_update_job
 from app.telegram.onboarding import INVALID_LINK, NOT_MEMBER, token_hash
-from app.telegram.webhook import Update, telegram_webhook
+from app.telegram.webhook import MAX_UPDATE_BYTES, Update, telegram_webhook
 
 
 GROUP_CHAT = -1009000000050
@@ -57,6 +61,14 @@ class BotAPITests(unittest.TestCase):
             self.assertEqual((error.exception.code, error.exception.transient, error.exception.unsent),
                              (None, True, unsent))
 
+    def test_group_upgrade_reports_the_new_chat(self):
+        body = json.dumps({"ok": False, "error_code": 400, "description": "Bad Request: group chat was upgraded",
+                           "parameters": {"migrate_to_chat_id": -1009000000099}}).encode()
+        upgraded = HTTPError("https://api.telegram.org", 400, "Bad Request", {}, BytesIO(body))
+        with patch("app.telegram.api.urlopen", side_effect=upgraded), self.assertRaises(TelegramError) as error:
+            BotAPI("123:test-token").send({"chat_id": -5, "text": "Тест"})
+        self.assertEqual((error.exception.code, error.exception.migrate_to), (400, -1009000000099))
+
 
 class WebhookTests(unittest.TestCase):
     def test_denies_bad_secret_and_reports_unavailable_database(self):
@@ -70,6 +82,20 @@ class WebhookTests(unittest.TestCase):
                 with self.assertRaises(HTTPException) as unavailable:
                     telegram_webhook(Update(update_id=1), "test-secret")
                 self.assertEqual(unavailable.exception.status_code, 503)
+
+    def test_secret_and_size_are_checked_before_the_body_is_parsed(self):
+        def post(client, content, token="test-secret"):
+            return client.post("/telegram/webhook", content=content,
+                               headers={"X-Telegram-Bot-Api-Secret-Token": token}).status_code
+
+        with patch.dict(os.environ, TELEGRAM_WEBHOOK_SECRET="test-secret", DATABASE_URL="postgresql://test"), \
+                patch("app.telegram.webhook.psycopg.connect") as connect, TestClient(app) as client:
+            self.assertEqual(post(client, b"x" * (MAX_UPDATE_BYTES + 1), token="wrong"), 403)
+            self.assertEqual(post(client, b"x" * (MAX_UPDATE_BYTES + 1)), 413)
+            # A chunked body has no Content-Length, so the limit is enforced while reading.
+            self.assertEqual(post(client, iter([b"x" * MAX_UPDATE_BYTES, b"x"])), 413)
+            self.assertEqual(post(client, b'{"update_id": "1"}'), 422)
+            connect.assert_not_called()
 
 
 @unittest.skipUnless(os.getenv("BILET_TEST_DATABASE_URL"), "Requires a seeded test PostgreSQL")
@@ -207,6 +233,24 @@ class OnboardingTests(unittest.TestCase):
         self.bot.send_error = None
         self.assertEqual(handle_reply_job(self.db, run_again(recovered), self.bot), "done")
         self.assertEqual([message["chat_id"] for message in self.bot.messages], [ADMIN])
+
+    def test_send_to_an_upgraded_group_moves_the_binding_and_retries(self):
+        new_chat = -1009000000059
+        self.addCleanup(self.db.execute, "DELETE FROM study_groups WHERE telegram_chat_id = %s", (new_chat,))
+        self.addCleanup(self.db.execute, "DELETE FROM telegram_send_limits WHERE chat_id = %s", (new_chat,))
+        group = self.db.execute("""
+            INSERT INTO study_groups (telegram_chat_id, title) VALUES (%s, 'Группа') RETURNING id
+        """, (GROUP_CHAT,)).fetchone()["id"]
+        job = self.queue_reply("upgraded", GROUP_CHAT)
+        with patch.object(self.bot, "send", side_effect=[TelegramError(400, migrate_to=new_chat), 7]) as send:
+            self.assertEqual(handle_reply_job(self.db, job, self.bot), "queued")
+            self.assertEqual(self.db.execute("SELECT telegram_chat_id FROM study_groups WHERE id = %s",
+                                             (group,)).fetchone()["telegram_chat_id"], new_chat)
+            self.db.execute("UPDATE jobs SET run_at = clock_timestamp() WHERE id = %s", (job.id,))
+            retried = claim_job(self.db, ("telegram_reply",), 60)
+            self.assertEqual(retried.payload["chat_id"], new_chat)
+            self.assertEqual(handle_reply_job(self.db, retried, self.bot), "done")
+        self.assertEqual(send.call_args.args[0]["chat_id"], new_chat)
 
     def test_send_reservations_limit_bot_and_chat_independently(self):
         with patch("app.telegram.rate_limit.GLOBAL_INTERVAL", timedelta(seconds=10)):

@@ -201,17 +201,36 @@ class ImportFormatTests(unittest.TestCase):
         self.assertFalse(used)
 
     def test_numbered_subpoints_with_another_delimiter_stay_in_their_question(self):
+        def texts(source):
+            return [question["text"] for question in draft_questions(source, "questions.txt")[0]]
+
         source = "1. Нормальные формы:\n   1) первая\n   2) вторая\n2. Индексы?\n   1) B-дерево\n3. Транзакции?"
         pages = self.extract("questions.txt", source.encode())
-        questions, _, _ = draft_questions(pages[0]["text"], "questions.txt")
-        self.assertEqual([question["text"] for question in questions],
+        self.assertEqual(texts(pages[0]["text"]),
                          ["Нормальные формы: 1) первая 2) вторая", "Индексы? 1) B-дерево", "Транзакции?"])
-        questions, _, _ = draft_questions("1) Ключ?\n1. Первичный\n2. Внешний\n2) Индекс?", "questions.txt")
-        self.assertEqual([question["text"] for question in questions],
+        # After such runs were seen, a run that ends the text belongs to the last question.
+        self.assertEqual(texts("1. Формы:\n1) первая\n2) вторая\n2. Индексы?\n1) B-дерево"),
+                         ["Формы: 1) первая 2) вторая", "Индексы? 1) B-дерево"])
+        self.assertEqual(texts("1) Ключ?\n1. Первичный\n2. Внешний\n2) Индекс?"),
                          ["Ключ? 1. Первичный 2. Внешний", "Индекс?"])
+
+    def test_separate_numbered_lists_stay_separate_questions(self):
+        def texts(source):
+            return [question["text"] for question in draft_questions(source, "questions.txt")[0]]
+
+        preamble = ("Требования:\n1) Отвечать устно.\n2) Время 5 минут.\nВопросы:\n"
+                    "1. Что такое ключ?\n2. Что такое индекс?\n3. Что такое транзакция?")
+        self.assertEqual(texts(preamble), ["Отвечать устно.", "Время 5 минут. Вопросы:", "Что такое ключ?",
+                                           "Что такое индекс?", "Что такое транзакция?"])
+        practice = ("Теория\n1. Что такое ключ?\n2. Что такое индекс?\n"
+                    "Практика\n1) Создайте таблицу.\n2) Добавьте индекс.\n3) Напишите запрос.")
+        self.assertEqual(texts(practice), ["Что такое ключ?", "Что такое индекс? Практика", "Создайте таблицу.",
+                                           "Добавьте индекс.", "Напишите запрос."])
+        self.assertEqual(texts("1. Первый\n2) Второй\n1) Третий\n2) Четвёртый"),
+                         ["Первый", "Второй", "Третий", "Четвёртый"])
         # Sections that restart numbering with the same delimiter are still separate questions.
         sections = "1. Что такое ключ?\n2. Что такое индекс?\n1. Создайте таблицу.\n2. Добавьте индекс."
-        self.assertEqual(len(draft_questions(sections, "questions.txt")[0]), 4)
+        self.assertEqual(len(texts(sections)), 4)
 
     def test_damaged_docx_is_unreadable(self):
         stream = BytesIO()

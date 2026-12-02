@@ -97,21 +97,26 @@ def draft_questions(
 def without_numbered_subpoints(markers: list[re.Match]) -> list[re.Match]:
     """Drop numbered subpoints such as 1) and 2) under 1., so they stay in the parent question.
 
-    Extraction loses indentation, so a subpoint is a marker with the other delimiter that restarts at 1
-    or continues such a run. A marker with the questions' own delimiter always starts a new question.
+    Extraction loses indentation. A run that restarts at 1 with the other delimiter is a list of subpoints
+    when the parent list continues right after it, or when it ends the text after such runs were already
+    seen. Any other run, such as a preamble or a second section, keeps its items as questions.
     """
-    kept, delimiter, subpoint = [], None, None
-    for marker in markers:
-        if number := marker["number"]:
-            value = int(number[:-1])
-            if delimiter is None:
-                delimiter = number[-1]
-            elif number[-1] == delimiter:
-                subpoint = None
-            elif value == 1 or (subpoint is not None and value == subpoint + 1):
-                subpoint = value
+    kept, parent, nested, i = [], None, set(), 0
+    while i < len(markers):
+        number = markers[i]["number"]
+        if number and parent is not None and number[-1] != parent[1] and number[:-1] == "1":
+            end = i + 1
+            while end < len(markers) and markers[end]["number"] == f"{end - i + 1}{number[-1]}":
+                end += 1
+            following = markers[end]["number"] if end < len(markers) else None
+            if following == f"{parent[0] + 1}{parent[1]}" or (following is None and number[-1] in nested):
+                nested.add(number[-1])
+                i = end
                 continue
-        kept.append(marker)
+        if number:
+            parent = (int(number[:-1]), number[-1])
+        kept.append(markers[i])
+        i += 1
     return kept
 
 

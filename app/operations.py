@@ -14,7 +14,7 @@ from psycopg import Connection, Cursor
 from psycopg.rows import dict_row
 
 from app.imports.service import discard_uploads, storage_path
-from app.privacy import ledger_path, open_ledger, reapply_deletions, trim_ledger
+from app.privacy import ledger_path, ledger_status, open_ledger, reapply_deletions, trim_ledger
 
 
 def record_error(cursor: Cursor, job_id: UUID, provider: str, code: str) -> None:
@@ -186,7 +186,7 @@ def main() -> None:
                 output = purge_expired(db, storage_path())
             else:
                 with db.cursor() as cursor:
-                    output = metrics(cursor)
+                    output = metrics(cursor) | {"privacy_ledger": ledger_status(path)}
     except (psycopg.Error, OSError) as error:
         parser.exit(1, f"Operation failed ({type(error).__name__})\n")
     print(json.dumps(output, ensure_ascii=False))

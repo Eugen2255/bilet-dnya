@@ -95,7 +95,9 @@ def schedule_courses(connection: Connection, now: datetime) -> None:
                             result = CASE WHEN jobs.state = 'done' THEN NULL ELSE jobs.result END
                         WHERE (jobs.state = 'queued' AND jobs.run_at <> EXCLUDED.run_at)
                             OR (%s AND jobs.state = 'done'
-                                AND jobs.result = '{"skipped": "course_unavailable"}'::jsonb
+                                -- A pause or a removed weekday skipped the morning. A later window can reopen it.
+                                AND jobs.result IN ('{"skipped": "course_unavailable"}'::jsonb,
+                                                    '{"skipped": "non_study_day"}'::jsonb)
                                 AND jobs.run_at < EXCLUDED.run_at
                                 AND NOT EXISTS (
                                     SELECT 1 FROM group_days WHERE course_id = %s AND day = %s

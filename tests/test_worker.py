@@ -112,6 +112,32 @@ class WorkerTests(unittest.TestCase):
             """, (str(COURSE), DAY.isoformat())).fetchall()
             self.assertEqual(len(deliveries), 1)
 
+    def test_morning_skipped_on_a_removed_weekday_reopens_when_the_day_returns(self):
+        with self.db.transaction(force_rollback=True):
+            schedule_courses(self.db, MORNING - timedelta(minutes=1))
+            save_schedule(self.db, ORGANIZER, COURSE,
+                          {"weekdays": [day for day in range(1, 8) if day != DAY.isoweekday()]})
+            morning_id = self.make_due("morning")
+            job = claim_job(self.db, ("morning",), 30)
+            self.assertEqual(job.id, morning_id)
+            self.db.execute("UPDATE jobs SET run_at = %s WHERE id = %s", (MORNING, morning_id))
+            self.assertEqual(handle_schedule_job(self.db, job, MORNING), "done")
+            skipped = self.db.execute("SELECT result FROM jobs WHERE id = %s", (morning_id,)).fetchone()
+            self.assertEqual(skipped["result"], {"skipped": "non_study_day"})
+
+            # The organizer restores the day with a later start before the evening.
+            save_schedule(self.db, ORGANIZER, COURSE, {"weekdays": list(range(1, 8)), "morningAt": "11:00"})
+            schedule_courses(self.db, MORNING + timedelta(hours=1))
+            moved = MORNING + timedelta(hours=2)
+            current = self.db.execute("SELECT state, run_at, tries FROM jobs WHERE id = %s", (morning_id,)).fetchone()
+            self.assertEqual(current, {"state": "queued", "run_at": moved, "tries": 0})
+
+            self.make_due("morning")
+            job = claim_job(self.db, ("morning",), 30)
+            self.assertEqual(handle_schedule_job(self.db, job, moved), "done")
+            opened = self.db.execute("SELECT result FROM jobs WHERE id = %s", (morning_id,)).fetchone()["result"]
+            self.assertIn("groupDayId", opened)
+
     def test_digest_while_paused_saves_snapshot_without_publication(self):
         with self.db.transaction(force_rollback=True):
             schedule_courses(self.db, MORNING - timedelta(minutes=1))

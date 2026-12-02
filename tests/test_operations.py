@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -18,10 +19,11 @@ from psycopg.types.json import Jsonb
 from app.ai.grading import Grader
 from app.main import app
 from app.operations import metrics, purge_expired, replay_restored
+from app.privacy import ledger_status
 from app.queue import claim_job, enqueue_delivery
 from app.telegram.jobs import handle_reply_job, handle_update_job
 from app.telegram.webhook import Update, store_update
-from app.worker import run
+from app.worker import maintain, run
 from test_grading import FakeModel
 from test_miniapp import BOT_TEST_TOKEN, ORIGIN, signed_data
 from test_study_flow import FakeTelegram
@@ -169,6 +171,38 @@ class OperationsTests(unittest.TestCase):
                 deleted = client.request("DELETE", f"/v1/courses/{selected}",
                                          json={"confirmTitle": "Тестовый курс удаления"}, headers=headers)
                 self.assertEqual(deleted.status_code, status, deleted.text)
+        # A backup taken before the deletion brings the course back. Replaying the ledger removes it again.
+        self.db.execute("INSERT INTO courses (id, group_id, title) VALUES (%s, %s, 'Тестовый курс удаления')",
+                        (selected, self.group))
+        self.assertEqual(replay_restored(self.db, self.ledger), 1)
+        self.assertIsNone(self.db.execute("SELECT id FROM courses WHERE id = %s", (selected,)).fetchone())
+        self.assertEqual(replay_restored(self.db, self.ledger), 0)
+
+    def test_course_is_kept_when_the_deletion_cannot_be_journaled(self):
+        self.member(ADMIN, "organizer")
+        course, _, _ = self.course()
+        with TestClient(app, base_url=ORIGIN) as client, \
+                patch("app.miniapp.routes.journal_course_deletion", side_effect=OSError("read-only volume")):
+            login = client.post("/v1/auth/telegram", headers={"Origin": ORIGIN},
+                                json={"initData": signed_data(ADMIN, datetime.now(timezone.utc))})
+            headers = {"Origin": ORIGIN, "X-CSRF-Token": login.json()["csrfToken"]}
+            refused = client.request("DELETE", f"/v1/courses/{course}",
+                                     json={"confirmTitle": "Тестовый курс удаления"}, headers=headers)
+        self.assertEqual(refused.status_code, 503, refused.text)
+        self.assertIsNotNone(self.db.execute("SELECT id FROM courses WHERE id = %s", (course,)).fetchone())
+
+    def test_damaged_ledger_does_not_stop_retention(self):
+        expired, _, _ = self.course(exam=self.day - timedelta(days=31))
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        self.ledger.write_bytes(b"not a SQLite database" * 100)
+        self.assertEqual(ledger_status(self.ledger), "unreadable")
+        with self.assertLogs("app.worker", level="ERROR") as logs:
+            maintain(self.db, self.storage)
+        self.assertIn("Deletion ledger unavailable", logs.output[0])
+        self.assertIsNone(self.db.execute("SELECT id FROM courses WHERE id = %s", (expired,)).fetchone())
+        # Restoration still refuses to run without a readable ledger.
+        with self.assertRaises(sqlite3.DatabaseError):
+            replay_restored(self.db, self.ledger)
 
     def test_ten_parallel_webhook_answers_record_visible_latencies(self):
         course, ticket, rubric = self.course()

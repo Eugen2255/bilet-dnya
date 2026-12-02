@@ -8,12 +8,17 @@ from app.settings import settings
 
 
 class TelegramError(Exception):
-    def __init__(self, code: int | None = None, retry_after: int | None = None, *, unsent: bool = False):
+    def __init__(
+        self, code: int | None = None, retry_after: int | None = None, *, unsent: bool = False,
+        migrate_to: int | None = None,
+    ):
         super().__init__(f"Telegram API error {code}" if code is not None else "Telegram API unavailable")
         self.code = code
         self.retry_after = retry_after
         # True when the request never reached Telegram, so repeating it cannot duplicate a message.
         self.unsent = unsent
+        # The supergroup that replaced the target group chat.
+        self.migrate_to = migrate_to
 
     @property
     def transient(self) -> bool:
@@ -77,6 +82,10 @@ def response_error(payload: object, status: int | None = None) -> TelegramError:
     if not isinstance(payload, dict):
         return TelegramError(status)
     code = payload.get("error_code")
-    parameters = payload.get("parameters")
-    delay = parameters.get("retry_after") if isinstance(parameters, dict) else None
-    return TelegramError(code if type(code) is int else status, delay if type(delay) is int and delay > 0 else None)
+    parameters = payload.get("parameters") if isinstance(payload.get("parameters"), dict) else {}
+    delay = parameters.get("retry_after")
+    migrate_to = parameters.get("migrate_to_chat_id")
+    return TelegramError(
+        code if type(code) is int else status, delay if type(delay) is int and delay > 0 else None,
+        migrate_to=migrate_to if type(migrate_to) is int and -(1 << 52) <= migrate_to < 0 else None,
+    )

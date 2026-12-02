@@ -1,5 +1,6 @@
 import os
 import re
+import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from typing import Annotated
 from uuid import UUID
@@ -23,6 +24,7 @@ from app.miniapp.security import (
     SESSION_AGE, SESSION_COOKIE, Database, Reader, Writer, check_origin, create_session, verify_init_data,
 )
 from app.operations import delete_courses
+from app.privacy import journal_course_deletion
 from app.progress import read_dashboard
 from app.rubrics.retry import read_rubric_generation, request_rubric_generation
 from app.rubrics.service import add_question, confirm_import, list_tickets, read_source_chunk, update_rubric
@@ -146,6 +148,10 @@ def remove_course(course_id: UUID, payload: DeleteCourse, db: Database, user: Wr
         course = organizer_course(db, user.user_id, course_id)
         if payload.confirmTitle != course["title"]:
             raise ApiError("INVALID_INPUT", "Введите точное название курса.")
+        try:
+            journal_course_deletion(course_id)
+        except (sqlite3.Error, OSError):
+            raise ApiError("SERVICE_UNAVAILABLE", "Удаление временно недоступно. Попробуйте позже.", 503) from None
         imports = delete_courses(cursor, [course_id])
     for import_id in imports:
         discard_uploads(storage_path(), import_id)

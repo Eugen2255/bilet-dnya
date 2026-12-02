@@ -210,6 +210,15 @@ def handle_reply_job(connection: Connection, job: Job, bot: BotAPI, *, pace: boo
                 return defer_job(cursor, job, error, retry_at=retry_at)
         if (delay := retry_delay(error, current["tries"])) is not None:
             return defer_job(cursor, job, error, delay=delay)
+        if error.migrate_to is not None and chat_id and current["tries"] < MAX_TRIES:
+            # The group became a supergroup. Move the binding unless the new chat is bound to another group,
+            # point a fixed reply at the new chat and send again. Group posts read the bound chat at send time.
+            migrate_chat(cursor, chat_id, error.migrate_to)
+            cursor.execute("""
+                UPDATE jobs SET payload = jsonb_set(payload, '{chat_id}', to_jsonb(%s::bigint))
+                WHERE id = %s AND payload->>'chat_id' = %s
+            """, (error.migrate_to, job.id, str(chat_id)))
+            return defer_job(cursor, job, error, delay=1)
         if error.code == 403 and chat_id:
             block_chat(cursor, chat_id, send_started_at)
         # Without a response Telegram may have sent the message, unless the request never left.

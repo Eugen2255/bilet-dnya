@@ -9,8 +9,11 @@ services:
       TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
       MINI_APP_URL: ${MINI_APP_URL:-}
       IMPORT_STORAGE: /srv/bilet/uploads
+      # Course deletions from the Mini App are journaled next to account deletions.
+      PRIVACY_LEDGER_PATH: /srv/bilet/privacy/deletions.sqlite3
     volumes:
       - import_uploads:/srv/bilet/uploads
+      - privacy_ledger:/srv/bilet/privacy
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
