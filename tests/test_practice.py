@@ -9,7 +9,10 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from app.practice import TicketProgress, ensure_portion, plan_portion, remember_weak_attempt, study_day_count
+from app.practice import (
+    TicketProgress, ensure_portion, issue_repeat, plan_portion, reconsider_personal_repeat, remember_weak_attempt,
+    study_day_count,
+)
 from app.progress import read_dashboard
 from app.queue import claim_job
 from app.schedule import day_window, handle_schedule_job, open_day, save_digest, schedule_courses
@@ -161,6 +164,140 @@ class PracticeIntegrationTests(unittest.TestCase):
                 self.assertIsNone(cursor.execute("""
                     SELECT 1 FROM jobs WHERE type = 'deliver_digest' AND payload->>'groupDayId' = %s
                 """, (str(day["id"]),)).fetchone())
+
+    def test_rubric_approved_during_planning_keeps_the_ticket_with_the_locked_version(self):
+        url = os.environ["BILET_TEST_DATABASE_URL"]
+        ticket, locked = UUID("50000000-0000-4000-8000-000000000003"), UUID("60000000-0000-4000-8000-000000000003")
+        with psycopg.connect(url, autocommit=True, row_factory=dict_row) as db, \
+                psycopg.connect(url, autocommit=True, row_factory=dict_row) as editor:
+            # Fail instead of hanging if the approval ever waits for the planner's transaction.
+            editor.execute("SET lock_timeout = '5s'")
+
+            def approve_new_version():
+                newer = editor.execute("""
+                    INSERT INTO rubrics (ticket_id, version, state, answer, source_status, points)
+                    SELECT ticket_id, 2, 'approved', answer, source_status, points FROM rubrics WHERE id = %s
+                    RETURNING id
+                """, (locked,)).fetchone()["id"]
+                editor.execute("UPDATE tickets SET approved_rubric_id = %s WHERE id = %s", (newer, ticket))
+
+            class RacingCursor:
+                """Commits an approval right after the planner locks the approved versions."""
+
+                def __init__(self, cursor):
+                    self.cursor, self.pending = cursor, True
+
+                def execute(self, query, params=None):
+                    result = self.cursor.execute(query, params)
+                    if self.pending and "FOR SHARE OF r" in query:
+                        self.pending = False
+                        approve_new_version()
+                    return result
+
+            try:
+                with db.transaction(force_rollback=True), db.cursor() as cursor:
+                    cursor.execute("""
+                        UPDATE courses SET exam_date = %s, timezone = 'UTC', weekdays = %s::smallint[] WHERE id = %s
+                    """, (FRIDAY + timedelta(days=28), WEEKDAYS, COURSE))
+                    course = cursor.execute("SELECT * FROM courses WHERE id = %s", (COURSE,)).fetchone()
+                    student = self.add_student(cursor, course, 71)
+                    plan = ensure_portion(RacingCursor(cursor), course, student, FRIDAY, ticket)
+                    issued = cursor.execute("""
+                        SELECT rubric_id FROM assignments WHERE member_id = %s AND ticket_id = %s AND day = %s
+                    """, (student, ticket, FRIDAY)).fetchone()
+                    self.assertGreater(plan["assigned_count"], 0)
+                    self.assertEqual(issued, {"rubric_id": locked})
+            finally:
+                # The approval was committed by another connection, so restore the seed course explicitly.
+                editor.execute("UPDATE tickets SET approved_rubric_id = %s WHERE id = %s", (locked, ticket))
+                editor.execute("DELETE FROM rubrics WHERE ticket_id = %s AND version = 2", (ticket,))
+
+    def test_successful_appeal_moves_the_first_repeat_to_the_remaining_weak_answer(self):
+        monday, tuesday = FRIDAY + timedelta(days=3), FRIDAY + timedelta(days=4)
+        ticket, rubric = UUID("50000000-0000-4000-8000-000000000001"), UUID("60000000-0000-4000-8000-000000000001")
+        with psycopg.connect(os.environ["BILET_TEST_DATABASE_URL"], autocommit=True, row_factory=dict_row) as db:
+            with db.transaction(force_rollback=True), db.cursor() as cursor:
+                cursor.execute("""
+                    UPDATE courses SET exam_date = %s, timezone = 'UTC', weekdays = %s::smallint[] WHERE id = %s
+                """, (FRIDAY + timedelta(days=28), WEEKDAYS, COURSE))
+                course = cursor.execute("SELECT * FROM courses WHERE id = %s", (COURSE,)).fetchone()
+                student = self.add_student(cursor, course, 72)
+                attempts = {}
+                for offset, day in enumerate((monday, tuesday)):
+                    attempts[day] = cursor.execute("""
+                        WITH assignment AS (
+                            INSERT INTO assignments (course_id, group_id, member_id, day, ticket_id, rubric_id, kind, state)
+                            VALUES (%s, %s, %s, %s, %s, %s, 'daily', 'answered') RETURNING id
+                        )
+                        INSERT INTO attempts (assignment_id, telegram_update_id, body, status, result, graded_at)
+                        SELECT id, %s, 'Слабый ответ', 'graded', %s, %s FROM assignment RETURNING id
+                    """, (COURSE, course["group_id"], student, day, ticket, rubric, 900000003101 + offset,
+                          Jsonb({"score": 2}), datetime.combine(day, time(12), timezone.utc))).fetchone()["id"]
+                    remember_weak_attempt(cursor, attempts[day])
+
+                def repeat():
+                    return cursor.execute("""
+                        SELECT due_day, origin_attempt_id, state FROM repeats
+                        WHERE member_id = %s AND ticket_id = %s AND step = 1
+                    """, (student, ticket)).fetchone()
+
+                self.assertEqual(repeat(), {"due_day": monday + timedelta(days=2),
+                                            "origin_attempt_id": attempts[monday], "state": "pending"})
+                # An appeal raises Monday's grade. Tuesday's weak answer now supports the repeat, due on Thursday.
+                reconsider_personal_repeat(cursor, attempts[monday], 2, 4)
+                self.assertEqual(repeat(), {"due_day": tuesday + timedelta(days=2),
+                                            "origin_attempt_id": attempts[tuesday], "state": "pending"})
+
+    def test_appeal_picks_the_earliest_weak_answer_and_keeps_the_second_repeat_date(self):
+        monday = FRIDAY + timedelta(days=3)
+        tuesday, wednesday = monday + timedelta(days=1), monday + timedelta(days=2)
+        ticket, rubric = UUID("50000000-0000-4000-8000-000000000001"), UUID("60000000-0000-4000-8000-000000000001")
+        with psycopg.connect(os.environ["BILET_TEST_DATABASE_URL"], autocommit=True, row_factory=dict_row) as db:
+            with db.transaction(force_rollback=True), db.cursor() as cursor:
+                cursor.execute("""
+                    UPDATE courses SET exam_date = %s, timezone = 'UTC', weekdays = %s::smallint[] WHERE id = %s
+                """, (monday + timedelta(days=14), WEEKDAYS, COURSE))
+                course = cursor.execute("SELECT * FROM courses WHERE id = %s", (COURSE,)).fetchone()
+                student = self.add_student(cursor, course, 73)
+                attempts = {}
+                # Tuesday's answer is graded after Wednesday's, for example after a model outage.
+                for number, (day, graded) in enumerate([(monday, monday), (wednesday, wednesday),
+                                                       (tuesday, wednesday + timedelta(hours=6))]):
+                    attempts[day] = cursor.execute("""
+                        WITH assignment AS (
+                            INSERT INTO assignments (course_id, group_id, member_id, day, ticket_id, rubric_id, kind, state)
+                            VALUES (%s, %s, %s, %s, %s, %s, 'daily', 'answered') RETURNING id
+                        )
+                        INSERT INTO attempts (assignment_id, telegram_update_id, body, status, result, graded_at)
+                        SELECT id, %s, 'Слабый ответ', 'graded', %s, %s FROM assignment RETURNING id
+                    """, (COURSE, course["group_id"], student, day, ticket, rubric, 900000003111 + number,
+                          Jsonb({"score": 2}), datetime.combine(graded, time(12), timezone.utc))).fetchone()["id"]
+                    remember_weak_attempt(cursor, attempts[day])
+
+                def repeats():
+                    return cursor.execute("""
+                        SELECT step, due_day, origin_attempt_id, state FROM repeats
+                        WHERE member_id = %s AND ticket_id = %s ORDER BY step
+                    """, (student, ticket)).fetchall()
+
+                first = cursor.execute("SELECT id FROM repeats WHERE member_id = %s AND step = 1",
+                                       (student,)).fetchone()["id"]
+                issue_repeat(cursor, course, first, wednesday)
+                second_due = repeats()[1]["due_day"]
+                # A late appeal raises Monday's grade after the first repeat was issued.
+                reconsider_personal_repeat(cursor, attempts[monday], 2, 4)
+                self.assertEqual(repeats()[1], {"step": 2, "due_day": second_due,
+                                                "origin_attempt_id": attempts[tuesday], "state": "pending"})
+
+                # With the exam on Friday, Wednesday's answer has no first repeat date left. The earliest weak
+                # answer, Tuesday's, still supports Thursday although it was graded last.
+                cursor.execute("UPDATE courses SET exam_date = %s WHERE id = %s", (monday + timedelta(days=4), COURSE))
+                cursor.execute("DELETE FROM repeats WHERE member_id = %s AND step = 2", (student,))
+                cursor.execute("UPDATE repeats SET state = 'pending', origin_attempt_id = %s WHERE id = %s",
+                               (attempts[monday], first))
+                reconsider_personal_repeat(cursor, attempts[monday], 2, 4)
+                self.assertEqual(repeats(), [{"step": 1, "due_day": tuesday + timedelta(days=2),
+                                              "origin_attempt_id": attempts[tuesday], "state": "pending"}])
 
     @staticmethod
     def add_student(cursor, course, number):

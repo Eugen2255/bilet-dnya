@@ -109,6 +109,11 @@ def reconcile_memberships(connection: Connection, bot: BotAPI) -> dict[str, int]
                     summary["unverified"] += 1
                 else:
                     summary["checked"] += 1
+                    # A present member keeps their state. Recording that snapshot would only advance the event
+                    # watermark and make a queued leave and rejoin look stale, so the rejoin would not revoke access.
+                    if present:
+                        sleep(MIN_CHECK_INTERVAL)
+                        continue
                     with connection.transaction():
                         lock_account(cursor, user_id)
                         # Telegram events win ties with snapshots, which have no update ID.

@@ -22,6 +22,7 @@ from app.operations import metrics, purge_expired, replay_restored
 from app.privacy import ledger_status
 from app.queue import claim_job, enqueue_delivery
 from app.telegram.jobs import handle_reply_job, handle_update_job
+from app.telegram.study import portion_markup
 from app.telegram.webhook import Update, store_update
 from app.worker import maintain, run
 from test_grading import FakeModel
@@ -158,7 +159,18 @@ class OperationsTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT body, result FROM attempts WHERE id = %s", (attempt,)).fetchone(),
                          {"body": None, "result": {"score": 1, "errorCount": 1}})
         self.assertEqual(purge_expired(self.db, self.storage, as_of=self.now + timedelta(days=24))["removed_courses"], 1)
-        selected, _, _ = self.course()
+        selected, selected_ticket, selected_rubric = self.course()
+        self.assignment(selected, selected_ticket, selected_rubric, chat)
+        menu_assignment = self.db.execute("SELECT id FROM assignments WHERE course_id = %s",
+                                          (selected,)).fetchone()["id"]
+        with self.db.cursor() as cursor:
+            enqueue_delivery(cursor, "telegram_reply:900000011199:today", "telegram_reply", {
+                "chat_id": chat, "text": "Выберите билет.",
+                "reply_markup": portion_markup([{"id": menu_assignment, "ordinal": 1, "question": "Вопрос"}]),
+                "courseIds": [str(selected)],
+            })
+            enqueue_delivery(cursor, "telegram_reply:900000011198:reply", "telegram_reply",
+                             {"chat_id": chat, "text": "Другой ответ"})
         for user, status in [(chat, 403), (ADMIN, 200)]:
             with TestClient(app, base_url=ORIGIN) as client:
                 login = client.post("/v1/auth/telegram", headers={"Origin": ORIGIN},
@@ -171,6 +183,10 @@ class OperationsTests(unittest.TestCase):
                 deleted = client.request("DELETE", f"/v1/courses/{selected}",
                                          json={"confirmTitle": "Тестовый курс удаления"}, headers=headers)
                 self.assertEqual(deleted.status_code, status, deleted.text)
+        # The queued /today menu of the deleted course is not sent. Other replies stay queued.
+        self.assertEqual([row["key"] for row in self.db.execute("""
+            SELECT key FROM jobs WHERE key IN ('telegram_reply:900000011199:today', 'telegram_reply:900000011198:reply')
+        """).fetchall()], ["telegram_reply:900000011198:reply"])
         # A backup taken before the deletion brings the course back. Replaying the ledger removes it again.
         self.db.execute("INSERT INTO courses (id, group_id, title) VALUES (%s, %s, 'Тестовый курс удаления')",
                         (selected, self.group))

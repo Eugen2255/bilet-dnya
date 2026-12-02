@@ -23,6 +23,10 @@ class StudyEvent:
     message_id: int | None = None
     callback_id: str = ""
     addressed_to: str = ""
+    # Text and Unix time of the bot message the answer replies to. Telegram fills both, and only the bot
+    # and the student write in a private chat.
+    prompt_text: str = ""
+    prompt_sent_at: int | None = None
 
 
 def study_event(update: dict) -> StudyEvent | None:
@@ -58,8 +62,17 @@ def study_event(update: dict) -> StudyEvent | None:
             return StudyEvent("rating", user_id, chat_id, text=argument.strip().lower(), addressed_to=addressed_to)
         if command.startswith("/") and target_id is None:
             return None
+    author = target.get("from") if isinstance(target, dict) else None
+    by_bot = isinstance(author, dict) and author.get("is_bot") is True
+    prompt, sent_at = (target.get("text"), target.get("date")) if by_bot else (None, None)
     return StudyEvent("answer", user_id, chat_id, text=text if isinstance(text, str) else "",
-                      message_id=target_id if type(target_id) is int else None)
+                      message_id=target_id if type(target_id) is int else None,
+                      prompt_text=prompt if isinstance(prompt, str) else "",
+                      prompt_sent_at=sent_at if type(sent_at) is int else None)
+
+
+def prompt_text(ordinal: int, question: str) -> str:
+    return f"Билет {ordinal}. {question}\n\nОтветьте на это сообщение в 2–3 предложениях."
 
 
 def portion_markup(assignments: list[dict]) -> dict:
@@ -99,7 +112,7 @@ def show_today(
         if plan and (notice := portion_forecast(plan)):
             forecasts.append(f"{course['title']}\n{notice}" if len(courses) > 1 else notice)
     assignments = cursor.execute("""
-        SELECT a.id, t.question, t.ordinal, a.state, c.state AS course_state,
+        SELECT a.id, a.course_id, t.question, t.ordinal, a.state, c.state AS course_state,
             r.state AS rubric_state, p.id AS attempt_id, p.status AS attempt_status
         FROM assignments AS a JOIN courses AS c ON c.id = a.course_id
         JOIN memberships AS m ON m.id = a.member_id
@@ -133,16 +146,18 @@ def show_today(
     for attempt_id in ready:
         enqueue_delivery(cursor, f"today_grade:{update_id}:{attempt_id}", "deliver_grade",
                          {"attemptId": str(attempt_id)})
+    # Forecasts name courses and buttons carry their tickets, so the menu depends on all of them.
+    shown = sorted({str(course["id"]) for course in courses} | {str(row["course_id"]) for row in assignments})
     if open_tickets:
         reply(cursor, update_id, chat_id, "\n\n".join(["Выберите билет."] + forecasts),
-              portion_markup(open_tickets), slot="today")
+              portion_markup(open_tickets), slot="today", courses=shown)
     elif (not ready and group_id is None) or forecasts:
         waiting = any(row["attempt_status"] == "submitted" for row in assignments)
         reply(cursor, update_id, chat_id,
               "\n\n".join([
                   "Ответ принят, проверяем." if waiting else "На сегодня пока нет доступных билетов.",
                   *forecasts,
-              ]), slot="today")
+              ]), slot="today", courses=shown)
 
 
 def prompt_receipt_pending(cursor: Cursor, event: StudyEvent, received_at: datetime) -> bool:
@@ -169,6 +184,36 @@ def prompt_receipt_pending(cursor: Cursor, event: StudyEvent, received_at: datet
           settings.telegram.timeout_seconds + 1, event.message_id)).fetchone()["pending"]
 
 
+def prompt_assignment(cursor: Cursor, event: StudyEvent, received_at: datetime) -> dict | None:
+    """Find today's assignment whose prompt the student replied to when its message ID is not stored.
+
+    That happens when Telegram showed a prompt but its sendMessage response was lost, or when the student
+    replies to an earlier copy after reopening the ticket. Telegram fills reply_to_message itself.
+    The prompt must have been sent on the assignment's day, so a prompt for the same ticket from an earlier
+    day cannot answer today's assignment. Identical prompts in two courses stay ambiguous and are rejected.
+    """
+    if event.prompt_sent_at is None:
+        return None
+    rows = cursor.execute("""
+        SELECT a.id, a.state, r.state AS rubric_state, t.ordinal, t.question
+        FROM assignments AS a JOIN courses AS c ON c.id = a.course_id
+        JOIN memberships AS m ON m.id = a.member_id JOIN users AS u ON u.id = m.user_id
+        JOIN rubrics AS r ON r.id = a.rubric_id JOIN tickets AS t ON t.id = a.ticket_id
+        WHERE u.telegram_user_id = %s AND u.dm_chat_id = %s AND m.state = 'active'
+            AND c.state IN ('active', 'paused', 'closed') AND a.day < c.exam_date
+            AND a.day = (%s::timestamptz AT TIME ZONE c.timezone)::date
+            AND a.day = (to_timestamp(%s) AT TIME ZONE c.timezone)::date
+        ORDER BY a.id FOR NO KEY UPDATE OF a
+    """, (event.user_id, event.chat_id, received_at, event.prompt_sent_at)).fetchall()
+
+    def compact(text: str) -> str:
+        return " ".join(normalize("NFC", text).split())
+
+    shown = compact(event.prompt_text)
+    matches = [row for row in rows if compact(prompt_text(row["ordinal"], row["question"])) == shown]
+    return matches[0] if len(matches) == 1 else None
+
+
 def accept_answer(cursor: Cursor, update_id: int, event: StudyEvent, received_at: datetime) -> None:
     text = normalize("NFC", event.text.strip())
     if event.message_id is None or not 1 <= len(text) <= settings.practice.max_answer_chars:
@@ -185,6 +230,8 @@ def accept_answer(cursor: Cursor, update_id: int, event: StudyEvent, received_at
             AND a.day = (%s::timestamptz AT TIME ZONE c.timezone)::date
         ORDER BY a.id LIMIT 1 FOR NO KEY UPDATE OF a
     """, (event.user_id, event.chat_id, event.message_id, received_at)).fetchone()
+    if assignment is None and event.prompt_text:
+        assignment = prompt_assignment(cursor, event, received_at)
     if assignment is None:
         reply(cursor, update_id, event.chat_id, "Задание недоступно. Откройте текущую порцию через /today.")
         return

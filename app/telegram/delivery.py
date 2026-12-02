@@ -10,7 +10,7 @@ from app.queue import Job
 from app.reviews import APPEAL_WINDOW
 from app.schedule import local_time_utc
 from app.telegram.onboarding import issue_join_button, mini_app_button
-from app.telegram.study import portion_forecast, portion_markup
+from app.telegram.study import portion_forecast, portion_markup, prompt_text
 
 
 GRADE_TEXT_LIMIT = 4000
@@ -30,7 +30,19 @@ def ready_delivery(cursor: Cursor, job: Job, username: str = "") -> Outbound | N
         return None
     payload = job.payload
     if job.type == "telegram_reply":
-        return Outbound(payload) if type(payload.get("chat_id")) is int else None
+        if type(payload.get("chat_id")) is not int:
+            return None
+        if "courseIds" in payload:
+            # A /today menu enqueued around a course deletion must not show the deleted course.
+            courses = payload["courseIds"]
+            if not isinstance(courses, list) or not all(isinstance(course, str) for course in courses):
+                return None
+            present = cursor.execute("SELECT count(*) AS count FROM courses WHERE id::text = ANY (%s)",
+                                     (courses,)).fetchone()["count"]
+            if present != len(set(courses)):
+                return None
+            payload = {key: value for key, value in payload.items() if key != "courseIds"}
+        return Outbound(payload)
     if job.type == "telegram_callback":
         return Outbound(payload) if isinstance(payload.get("callback_query_id"), str) else None
     try:
@@ -53,7 +65,7 @@ def ready_delivery(cursor: Cursor, job: Job, username: str = "") -> Outbound | N
             if row:
                 return Outbound({
                     "chat_id": row["dm_chat_id"],
-                    "text": f"Билет {row['ordinal']}. {row['question']}\n\nОтветьте на это сообщение в 2–3 предложениях.",
+                    "text": prompt_text(row["ordinal"], row["question"]),
                     "reply_markup": {"force_reply": True, "input_field_placeholder": "Ваш ответ"},
                 }, prompt_id=row["id"], previous_prompt_message_id=row["dm_message_id"])
             return None

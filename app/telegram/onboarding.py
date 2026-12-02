@@ -180,10 +180,16 @@ def store_user(cursor: Cursor, user_id: int, dm_chat_id: int | None) -> UUID:
     """, (user_id, dm_chat_id)).fetchone()["id"]
 
 
-def reply(cursor: Cursor, update_id: int, chat_id: int, text: str, button: dict | None = None, slot: str = "reply"):
+def reply(
+    cursor: Cursor, update_id: int, chat_id: int, text: str, button: dict | None = None, slot: str = "reply",
+    courses: list[str] | None = None,
+):
     payload = {"chat_id": chat_id, "text": text}
     if button is not None:
         payload["reply_markup"] = button
+    if courses:
+        # Courses whose content the message shows. Deletion drops the job and delivery rechecks them.
+        payload["courseIds"] = courses
     enqueue_delivery(cursor, f"telegram_reply:{update_id}:{slot}", "telegram_reply", payload)
 
 

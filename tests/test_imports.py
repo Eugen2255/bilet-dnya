@@ -303,6 +303,85 @@ class ImportFormatTests(unittest.TestCase):
             {"ordinal": 2, "text": "Второй вопрос?"},
         ])
 
+    def test_typed_question_number_between_word_list_items_starts_a_question(self):
+        def paragraph(text, level=None):
+            props = (f'<w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+                     if level is not None else "")
+            return f"<w:p>{props}<w:r><w:t>{text}</w:t></w:r></w:p>"
+
+        numbers = """
+            <w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="multilevel"/>
+                <w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+                <w:lvl w:ilvl="1"><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/></w:lvl>
+            </w:abstractNum>
+            <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+        """
+        body = (paragraph("Первый вопрос?", 0) + paragraph("Подпункт первого", 1)
+                + paragraph("2. Второй вопрос?") + paragraph("Подпункт второго", 1)
+                + paragraph("1. Пояснение, а не вопрос.") + paragraph("Третий вопрос?", 0))
+        filename = "questions.docx"
+        questions, _, _ = draft_document_questions(self.extract(filename, docx_text(body, numbering=numbers)), filename)
+        self.assertEqual([question["text"] for question in questions], [
+            "Первый вопрос? • Подпункт первого",
+            "Второй вопрос? • Подпункт второго 1. Пояснение, а не вопрос.",
+            "Третий вопрос?",
+        ])
+        # A typed 1) 2) sublist stays in its question although 2) matches the next question number.
+        body = (paragraph("Первый вопрос?", 0) + paragraph("1) первый пункт") + paragraph("2) второй пункт")
+                + paragraph("Второй вопрос?", 0))
+        questions, _, _ = draft_document_questions(self.extract(filename, docx_text(body, numbering=numbers)), filename)
+        self.assertEqual([question["text"] for question in questions],
+                         ["Первый вопрос? 1) первый пункт 2) второй пункт", "Второй вопрос?"])
+
+    def test_docx_page_limit_counts_paragraph_page_breaks(self):
+        def document(paragraph, count, styles="", tail=""):
+            return docx_text("".join(paragraph.format(i=i) for i in range(1, count + 1)) + tail, styles=styles)
+
+        plain = '<w:p><w:r><w:t>Страница {i}</w:t></w:r></w:p>'
+        direct = '<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>Страница {i}</w:t></w:r></w:p>'
+        styled = '<w:p><w:pPr><w:pStyle w:val="Chapter"/></w:pPr><w:r><w:t>Глава {i}</w:t></w:r></w:p>'
+        chapter = """
+            <w:style w:type="paragraph" w:styleId="Break"><w:pPr><w:pageBreakBefore/></w:pPr></w:style>
+            <w:style w:type="paragraph" w:styleId="Chapter"><w:basedOn w:val="Break"/></w:style>
+        """
+        unbroken = chapter.replace('w:styleId="Chapter"><w:basedOn w:val="Break"/>',
+                                   'w:styleId="Chapter"><w:basedOn w:val="Break"/><w:pPr><w:pageBreakBefore w:val="false"/></w:pPr>')
+        default_style = ('<w:style w:type="paragraph" w:default="1" w:styleId="Normal">'
+                         '<w:pPr><w:pageBreakBefore/></w:pPr></w:style>')
+        defaults = '<w:docDefaults><w:pPrDefault><w:pPr><w:pageBreakBefore/></w:pPr></w:pPrDefault></w:docDefaults>'
+        cyclic = """
+            <w:style w:type="paragraph" w:styleId="A"><w:basedOn w:val="B"/></w:style>
+            <w:style w:type="paragraph" w:styleId="B"><w:basedOn w:val="A"/></w:style>
+        """
+        next_page = '<w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>Раздел {i}</w:t></w:r></w:p>'
+        continuous = ('<w:p><w:pPr><w:sectPr><w:type w:val="continuous"/></w:sectPr></w:pPr>'
+                      '<w:r><w:t>Раздел {i}</w:t></w:r></w:p>')
+        last_continuous = '<w:sectPr><w:type w:val="continuous"/></w:sectPr>'
+        # w:type tells how a section starts: 30 next-page sections ending in a continuous one make 30 pages.
+        cases = [
+            ("30 direct", document(direct, 30), True),
+            ("31 direct", document(direct, 31), False),
+            ("inherited style", document(styled, 31, chapter), False),
+            ("derived style off", document(styled, 31, unbroken), True),
+            ("default style", document(plain, 31, default_style), False),
+            ("document defaults", document(plain, 31, defaults), False),
+            ("direct off", document('<w:p><w:pPr><w:pageBreakBefore w:val="0"/></w:pPr>'
+                                    '<w:r><w:t>{i}</w:t></w:r></w:p>', 31, default_style), True),
+            ("cyclic styles", document('<w:p><w:pPr><w:pStyle w:val="A"/></w:pPr><w:r><w:t>{i}</w:t></w:r></w:p>',
+                                       31, cyclic), True),
+            ("30 sections, continuous last", document(next_page, 30, tail=last_continuous), True),
+            ("31 next-page sections", document(next_page, 30), False),
+            ("continuous sections", document(continuous, 31), True),
+        ]
+        for name, data, accepted in cases:
+            with self.subTest(name):
+                if accepted:
+                    self.assertTrue(self.extract("pages.docx", data))
+                else:
+                    with self.assertRaises(ImportProblem) as error:
+                        self.extract("pages.docx", data)
+                    self.assertEqual(error.exception.code, "TOO_MANY_PAGES")
+
     def test_word_literal_question_numbers_keep_native_bullet_subpoints(self):
         body = """
             <w:p><w:r><w:t>1. Первый вопрос?</w:t></w:r></w:p>

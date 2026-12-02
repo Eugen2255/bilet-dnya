@@ -118,6 +118,42 @@ class StudyFlowTests(unittest.TestCase):
                 "chatId": GROUP_CHAT, "expiresAt": expires.isoformat(), **extra,
             })
 
+    def test_reply_to_an_earlier_prompt_copy_is_accepted(self):
+        self.message(STUDENT_CHAT, "/today")
+        choice = self.bot.messages[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.callback(STUDENT_CHAT, choice)
+        first = self.bot.messages[-1]
+        first_id = len(self.bot.messages)
+        self.assertTrue(first["reply_markup"]["force_reply"])
+        # Reopening sends a new copy, and only its message ID is stored.
+        self.callback(STUDENT_CHAT, choice)
+        self.assertNotEqual(len(self.bot.messages), first_id)
+        chosen = choice.removeprefix("ticket:")
+        stored = self.db.execute("SELECT dm_message_id FROM assignments WHERE id = %s", (chosen,)).fetchone()
+        self.assertEqual(stored["dm_message_id"], len(self.bot.messages))
+
+        def answer(author, text, sent_at=None):
+            sent_at = sent_at or datetime.now(timezone.utc)
+            self.update(message={
+                "chat": {"type": "private", "id": STUDENT_CHAT}, "from": {"id": STUDENT_CHAT}, "text": text,
+                "reply_to_message": {"message_id": first_id, "from": author, "text": first["text"],
+                                     "date": int(sent_at.timestamp())},
+            })
+
+        bot = {"id": 1, "is_bot": True, "username": FakeTelegram.username}
+        # A quote of the same text by the student is not a bot prompt.
+        answer({"id": STUDENT_CHAT, "is_bot": False}, "Ответ на собственную цитату")
+        self.assertIn("Задание недоступно", self.bot.messages[-1]["text"])
+        # A prompt for the same ticket from an earlier day does not answer today's assignment.
+        answer(bot, "Вчерашний ответ", datetime.now(timezone.utc) - timedelta(days=1))
+        self.assertIn("Задание недоступно", self.bot.messages[-1]["text"])
+        answer(bot, "Ключ однозначно определяет строку.")
+        attempt = self.db.execute("""
+            SELECT p.body, a.state FROM attempts AS p JOIN assignments AS a ON a.id = p.assignment_id
+            WHERE a.id = %s
+        """, (chosen,)).fetchone()
+        self.assertEqual(attempt, {"body": "Ключ однозначно определяет строку.", "state": "answered"})
+
     def test_answer_and_result_recovery(self):
         self.message(STUDENT_CHAT, "/rating on")
         self.assertIn("может появиться", self.bot.messages[-1]["text"])

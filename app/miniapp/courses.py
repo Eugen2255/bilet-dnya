@@ -14,6 +14,7 @@ from app.schedule import close_expired_course, day_window, local_time_utc
 EDITOR_ROLES = ("organizer", "teacher")
 ORGANIZER = ("organizer",)
 INVALID_TIMEZONE = "Укажите часовой пояс IANA, например Asia/Novosibirsk."
+NO_PUBLICATION = "До экзамена нет учебного дня, когда можно опубликовать вопрос. Проверьте время и дни недели."
 FIELDS = {
     "examDate": "exam_date", "timezone": "timezone", "morningAt": "morning_at",
     "eveningAt": "evening_at", "weekdays": "weekdays",
@@ -189,6 +190,10 @@ def activate(db: Connection, user_id: UUID, course_id: UUID, key: str, acknowled
                     raise ApiError("STATE_CONFLICT", "Для запуска нужен черновик и свободная группа.", 409)
                 close_expired_course(cursor, running["id"], running["timezone"], today)
             days = remaining_days(course)
+            # The calendar can count a date the scheduler skips, such as a DST day whose morning and evening
+            # fall into the same skipped hour. Report that before asking to acknowledge the workload.
+            if first_publication(course, datetime.now(timezone.utc)) is None:
+                raise ApiError("INVALID_INPUT", NO_PUBLICATION)
             counts = db.execute("""
                 SELECT count(*) AS tickets, count(*) FILTER (WHERE r.state = 'approved') AS approved
                 FROM tickets AS t LEFT JOIN rubrics AS r ON r.id = t.approved_rubric_id WHERE t.course_id = %s
@@ -205,9 +210,12 @@ def activate(db: Connection, user_id: UUID, course_id: UUID, key: str, acknowled
                 UPDATE courses SET state = 'active' WHERE id = %s RETURNING schedule_from
             """, (course_id,)).fetchone()["schedule_from"]
             publication = first_publication(course, start)
+            if publication is None:
+                # Checked again at the recorded activation time. The transaction rolls back the activation.
+                raise ApiError("INVALID_INPUT", NO_PUBLICATION)
             result = {
                 "status": "active", "dailyTarget": target, "approvedRubrics": counts["approved"],
-                "firstPublicationAt": publication.isoformat() if publication else None,
+                "firstPublicationAt": publication.isoformat(),
                 "timezone": course["timezone"],
             }
             db.execute("""

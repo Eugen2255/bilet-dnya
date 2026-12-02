@@ -30,15 +30,29 @@ def draft_document_questions(
     groups: list[list[str]] = []
     parent = None
     skipped_intro = False
+    typed = None  # Delimiter and last number of a typed sublist inside the current question.
     for page in pages:
         position = page.get("list")
         text = page["text"]
         if position is None:
+            literal = QUESTION_MARKER.match(text)
+            if groups and literal and literal["number"]:
+                value, delimiter = int(literal["number"][:-1]), literal["number"][-1]
+                if value == 1 or typed == (delimiter, value - 1):
+                    # A typed 1) 2) sublist stays in the question even when a number matches the count.
+                    typed = (delimiter, value)
+                elif value == len(groups) + 1:
+                    # A typed number that continues the question count starts a question between Word list
+                    # items. Word subpoints that follow stay nested, because the parent list level is unchanged.
+                    groups.append([text[literal.end():]])
+                    typed = None
+                    continue
             if groups:
                 groups[-1].append(text)
             else:
                 skipped_intro = True
             continue
+        typed = None
         # Word also implements nested styles with separate level-zero lists.
         nested = parent is not None and (
             position["depth"] > parent["depth"]

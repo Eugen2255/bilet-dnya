@@ -225,6 +225,38 @@ class TelegramMembershipTests(unittest.TestCase):
         self.verified_join()
         self.assertEqual(self.state(), "removed")
 
+    def test_reconciliation_does_not_hide_a_queued_leave_and_rejoin(self):
+        self.db.execute("UPDATE memberships SET role = 'organizer' WHERE id = %s", (self.member,))
+        queued = []
+        for status, previous, seconds in (("left", "member", 3), ("member", "left", 2)):
+            update_id = next(self.sequence)
+            queued.append(update_id)
+            store_update(self.db, Update(update_id=update_id, chat_member={
+                "chat": {"type": "supergroup", "id": GROUP}, "from": {"id": OWNER},
+                "date": int((self.now - timedelta(seconds=seconds)).timestamp()),
+                "old_chat_member": {"status": previous, "user": {"id": STUDENT}},
+                "new_chat_member": {"status": status, "user": {"id": STUDENT}},
+            }))
+        # Reconciliation runs before the worker handles the events and sees the user back in the group.
+        def watermark():
+            return self.db.execute("""
+                SELECT telegram_member_at, telegram_member_update_id FROM memberships WHERE id = %s
+            """, (self.member,)).fetchone()
+
+        before = watermark()
+        with patch("app.telegram.membership.sleep"):
+            reconcile_memberships(self.db, self.bot)
+        self.assertEqual((self.state(), watermark()), ("active", before))
+        # Both events were queued in one transaction, so they share run_at and come in either order.
+        handled = []
+        for _ in queued:
+            job = claim_job(self.db, ("telegram_update",), 60)
+            handled.append(job.payload["updateId"])
+            self.assertEqual(handle_update_job(self.db, job, self.bot), "done")
+        self.assertCountEqual(handled, queued)
+        # A rejoin does not restore the organizer role.
+        self.assertEqual(self.state(), "removed")
+
     def test_reconciliation_applies_only_confirmed_telegram_status(self):
         self.bot.members[(GROUP, STUDENT)] = {"status": "left"}
         del self.bot.members[(GROUP, OWNER)]

@@ -116,6 +116,60 @@ def docx_indent(node: Element) -> int | None:
     return None
 
 
+def docx_enabled(flag: Element | None) -> bool:
+    return flag is not None and flag.get(W + "val", "true") not in {"0", "false", "off"}
+
+
+def docx_paragraph_breaks(root: Element, styles: Element) -> int:
+    """Count pages that paragraph properties start: page breaks before paragraphs and section starts.
+
+    A break comes from the paragraph, its style chain, the default paragraph style or the document defaults.
+    """
+    paragraph_styles = {
+        key: style for style in styles.findall(W + "style")
+        if (key := style.get(W + "styleId")) and style.get(W + "type", "paragraph") == "paragraph"
+    }
+    default_style = next((key for key, style in paragraph_styles.items()
+                          if style.get(W + "default") in {"1", "true", "on"}), None)
+    document_default = docx_enabled(styles.find(f"{W}docDefaults/{W}pPrDefault/{W}pPr/{W}pageBreakBefore"))
+    resolved: dict[str, bool] = {}
+
+    def style_breaks(style_id: str | None) -> bool:
+        # Untrusted styles can form long or cyclic basedOn chains, so resolve them without recursion.
+        chain: dict[str, None] = {}
+        while style_id in paragraph_styles and style_id not in resolved and style_id not in chain:
+            chain[style_id] = None
+            style_id = docx_value(paragraph_styles[style_id], "w:basedOn")
+        result = resolved.get(style_id, document_default)
+        for child_id in reversed(chain):
+            flag = paragraph_styles[child_id].find(f"{W}pPr/{W}pageBreakBefore")
+            if flag is not None:
+                result = docx_enabled(flag)
+            resolved[child_id] = result
+        return result
+
+    breaks = 0
+    # w:type says how the section that owns these properties starts, so the first section adds no page.
+    section_starts: list[str | None] = []
+    for index, paragraph in enumerate(root.iter(W + "p")):
+        props = paragraph.find(W + "pPr")
+        own = props.find(W + "pageBreakBefore") if props is not None else None
+        style_id = docx_value(props, "w:pStyle") if props is not None else None
+        if style_id not in paragraph_styles:
+            style_id = default_style
+        # A break before the first paragraph does not add a page.
+        if index and (docx_enabled(own) if own is not None else style_breaks(style_id)):
+            breaks += 1
+        section = props.find(W + "sectPr") if props is not None else None
+        if section is not None:
+            section_starts.append(docx_value(section, "w:type"))
+    if section_starts:
+        last = root.find(f"{W}body/{W}sectPr")
+        section_starts.append(docx_value(last, "w:type") if last is not None else None)
+        breaks += sum(start not in {"continuous", "nextColumn"} for start in section_starts[1:])
+    return breaks
+
+
 def docx_list_properties(root: Element, numbering: Element, styles: Element) -> dict[Element, dict]:
     definitions = {
         abstract.get(W + "abstractNumId"): {level.get(W + "ilvl"): level for level in abstract.findall(W + "lvl")}
@@ -204,7 +258,7 @@ def read_docx(filename: str, data: bytes) -> list[dict]:
             xml.ParseError, DefusedXmlException):
         raise ImportProblem("UNREADABLE_FILE", "Не удалось прочитать DOCX.", filename=filename) from None
 
-    explicit = sum(node.get(W + "type") == "page" for node in root.iter(W + "br"))
+    explicit = sum(node.get(W + "type") == "page" for node in root.iter(W + "br")) + docx_paragraph_breaks(root, styles)
     rendered = sum(1 for _ in root.iter(W + "lastRenderedPageBreak"))
     check_page_count(max(declared, explicit + 1, rendered + 1), filename)
     native_lists = docx_list_properties(root, numbering, styles)

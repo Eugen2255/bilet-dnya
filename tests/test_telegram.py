@@ -8,6 +8,7 @@ from itertools import count
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 import psycopg
 from fastapi import HTTPException
@@ -21,6 +22,7 @@ from app.telegram.api import BotAPI, TelegramError
 from app.telegram.jobs import handle_reply_job, handle_update_job
 from app.telegram.onboarding import INVALID_LINK, NOT_MEMBER, token_hash
 from app.telegram.webhook import MAX_UPDATE_BYTES, Update, telegram_webhook
+from test_worker import COURSE
 
 
 GROUP_CHAT = -1009000000050
@@ -233,6 +235,19 @@ class OnboardingTests(unittest.TestCase):
         self.bot.send_error = None
         self.assertEqual(handle_reply_job(self.db, run_again(recovered), self.bot), "done")
         self.assertEqual([message["chat_id"] for message in self.bot.messages], [ADMIN])
+
+    def test_menu_of_a_deleted_course_is_not_sent(self):
+        def menu(label, courses):
+            with self.db.cursor() as cursor:
+                enqueue_delivery(cursor, f"tg-test-reply-{label}", "telegram_reply",
+                                 {"chat_id": ADMIN, "text": "Выберите билет.", "courseIds": courses})
+            return claim_job(self.db, ("telegram_reply",), 60)
+
+        # A menu enqueued after its course was deleted is skipped at send time.
+        self.assertEqual(handle_reply_job(self.db, menu("deleted", [str(uuid4())]), self.bot), "done")
+        self.assertEqual(self.bot.messages, [])
+        self.assertEqual(handle_reply_job(self.db, menu("live", [str(COURSE)]), self.bot), "done")
+        self.assertEqual(self.bot.messages, [{"chat_id": ADMIN, "text": "Выберите билет."}])
 
     def test_send_to_an_upgraded_group_moves_the_binding_and_retries(self):
         new_chat = -1009000000059

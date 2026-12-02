@@ -95,23 +95,24 @@ def ensure_portion(cursor: Cursor, course: dict, member_id: UUID, day: date, com
     if saved:
         return saved
 
-    approved = cursor.execute("""
-        SELECT r.id FROM tickets AS t JOIN rubrics AS r ON r.id = t.approved_rubric_id
+    # Issue the rubric version locked here. Re-reading tickets.approved_rubric_id could see a newer approval
+    # that committed in between and would then drop the ticket from today's saved portion.
+    approved = {row["ticket_id"]: row["id"] for row in cursor.execute("""
+        SELECT t.id AS ticket_id, r.id FROM tickets AS t JOIN rubrics AS r ON r.id = t.approved_rubric_id
         WHERE t.course_id = %s AND r.state = 'approved' ORDER BY r.id FOR SHARE OF r
-    """, (course["id"],)).fetchall()
+    """, (course["id"],)).fetchall()}
     rows = cursor.execute("""
-        SELECT t.id, t.ordinal, r.id AS rubric_id, COALESCE(MAX(progress.passes), 0) AS passes
+        SELECT t.id, t.ordinal, COALESCE(MAX(progress.passes), 0) AS passes
         FROM tickets AS t
-        LEFT JOIN rubrics AS r ON r.id = t.approved_rubric_id AND r.id = ANY (%s)
         LEFT JOIN (
             SELECT a.ticket_id, count(DISTINCT a.day) AS passes
             FROM assignments AS a JOIN attempts AS p ON p.assignment_id = a.id
             WHERE a.course_id = %s AND a.member_id = %s AND a.day < %s AND p.status = 'graded'
             GROUP BY a.ticket_id
         ) AS progress ON progress.ticket_id = t.id
-        WHERE t.course_id = %s GROUP BY t.id, r.id ORDER BY t.ordinal
-    """, ([row["id"] for row in approved], course["id"], member_id, day, course["id"])).fetchall()
-    tickets = [TicketProgress(**row) for row in rows]
+        WHERE t.course_id = %s GROUP BY t.id ORDER BY t.ordinal
+    """, (course["id"], member_id, day, course["id"])).fetchall()
+    tickets = [TicketProgress(rubric_id=approved.get(row["id"]), **row) for row in rows]
     due = cursor.execute("""
         SELECT id, ticket_id FROM repeats
         WHERE course_id = %s AND member_id = %s AND state = 'pending' AND due_day <= %s
@@ -197,22 +198,36 @@ def reconsider_personal_repeat(cursor: Cursor, attempt_id: UUID, previous: int, 
     if row is None:
         return
     pending = cursor.execute("""
-        SELECT id, chain_id FROM repeats WHERE ticket_id = %s AND member_id = %s
+        SELECT id, chain_id, step FROM repeats WHERE ticket_id = %s AND member_id = %s
             AND origin_attempt_id = %s AND state = 'pending'
     """, (row["ticket_id"], row["member_id"], attempt_id)).fetchone()
     if pending is None:
         return
+    # The earliest remaining weak answer gives the earliest first repeat date. A later answer cannot
+    # give a date when the earliest one has none before the exam.
     other = cursor.execute("""
-        SELECT p.id FROM repeats AS first
+        SELECT p.id, a.day FROM repeats AS first
         JOIN personal_repeat_evidence AS evidence ON evidence.first_repeat_id = first.id
         JOIN attempts AS p ON p.id = evidence.attempt_id
+        JOIN assignments AS a ON a.id = p.assignment_id
         LEFT JOIN appeals AS appeal ON appeal.attempt_id = p.id
         WHERE first.chain_id = %s AND first.step = 1 AND p.id <> %s AND p.status = 'graded'
             AND (COALESCE(appeal.result, p.result)->>'score')::int < 3
-        ORDER BY p.graded_at, p.id LIMIT 1
+        ORDER BY a.day, p.graded_at, p.id LIMIT 1
     """, (pending["chain_id"], attempt_id)).fetchone()
-    if other:
+    if other is None:
+        cursor.execute("UPDATE repeats SET state = 'closed' WHERE id = %s", (pending["id"],))
+        return
+    if pending["step"] != 1:
+        # The second repeat is dated from the first repeat's issue, which an appeal does not change.
         cursor.execute("UPDATE repeats SET origin_attempt_id = %s WHERE id = %s", (other["id"], pending["id"]))
+        return
+    # The first repeat follows the weak answer that still supports it, two days after that answer.
+    due = next_study_day(other["day"] + timedelta(days=settings.practice.first_repeat_days),
+                         row["exam_date"], row["weekdays"])
+    if due is not None:
+        cursor.execute("UPDATE repeats SET origin_attempt_id = %s, due_day = %s WHERE id = %s",
+                       (other["id"], due, pending["id"]))
     else:
         cursor.execute("UPDATE repeats SET state = 'closed' WHERE id = %s", (pending["id"],))
 

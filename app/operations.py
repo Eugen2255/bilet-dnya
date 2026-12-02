@@ -78,8 +78,10 @@ def delete_courses(cursor: Cursor, course_ids: list[UUID]) -> list[UUID]:
             WHERE j.payload->>'courseId' = ANY (%s) OR j.payload->>'importId' = ANY (%s)
             OR j.payload->>'assignmentId' IN (SELECT assignment_id::text FROM owned)
             OR j.payload->>'attemptId' IN (SELECT attempt_id::text FROM owned)
+            -- A queued /today menu lists the courses whose tickets and forecasts it shows.
+            OR j.payload->'courseIds' ?| %s
             FOR UPDATE OF j SKIP LOCKED)
-    """, (course_ids, list(map(str, course_ids)), list(map(str, imports))))
+    """, (course_ids, list(map(str, course_ids)), list(map(str, imports)), list(map(str, course_ids))))
     cursor.execute("DELETE FROM courses WHERE id = ANY (%s)", (course_ids,))
     return imports
 
