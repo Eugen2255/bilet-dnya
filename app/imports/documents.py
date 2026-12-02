@@ -27,6 +27,7 @@ MAX_CHARS = settings.imports.max_total_chars
 MAX_DOCX_UNPACKED = 25 * 1024 * 1024
 MAX_PIXELS = 20_000_000
 MAX_IMPORT_SECONDS = settings.imports.timeout_seconds
+PDF_SPARSE_TEXT_CHARS = 64
 WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 W = "{" + WORD_NS + "}"
 EXTENSIONS = {".txt": "txt", ".pdf": "pdf", ".docx": "docx", ".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png"}
@@ -280,6 +281,27 @@ def read_docx(filename: str, data: bytes) -> list[dict]:
     return records
 
 
+def has_page_scan(page: pdfium.PdfPage) -> bool:
+    """Detect a page-sized raster while ignoring small logos and illustrations."""
+    left, bottom, right, top = page.get_bbox()
+    area = (right - left) * (top - bottom)
+    if area <= 0 or not math.isfinite(area):
+        return False
+    for image in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE]):
+        bounds = image.get_bounds()
+        # Images inside Form XObjects use the form's coordinates.
+        form = image.container
+        while form is not None:
+            bounds = form.get_matrix().on_rect(*bounds)
+            form = form.container
+        x0, y0, x1, y1 = bounds
+        width = max(0, min(right, x1) - max(left, x0))
+        height = max(0, min(top, y1) - max(bottom, y0))
+        if width * height >= area / 2:
+            return True
+    return False
+
+
 def read_pdf(filename: str, data: bytes, deadline: float) -> list[dict]:
     section = None
     try:
@@ -293,7 +315,8 @@ def read_pdf(filename: str, data: bytes, deadline: float) -> list[dict]:
                 with closing(pdf[i]) as page:
                     with closing(page.get_textpage()) as textpage:
                         text = clean_text(textpage.get_text_bounded())
-                    if not text:
+                    # A digitally added page number or footer can be the only searchable text on a scan.
+                    if not text or (len(text) <= PDF_SPARSE_TEXT_CHARS and has_page_scan(page)):
                         width, height = page.get_size()
                         if width <= 0 or height <= 0 or not math.isfinite(width * height):
                             raise ImportProblem("UNREADABLE_FILE", "Некорректный размер страницы.",
@@ -302,7 +325,9 @@ def read_pdf(filename: str, data: bytes, deadline: float) -> list[dict]:
                         if max(width, height) * scale > 12_000:
                             scale = 12_000 / max(width, height)
                         with closing(page.render(scale=scale)) as bitmap:
-                            text = ocr(bitmap.to_pil(), filename, section, deadline)
+                            recognized = ocr(bitmap.to_pil(), filename, section, deadline)
+                        if len(recognized) > len(text):
+                            text = recognized
                 total += len(text)
                 if total > MAX_CHARS:
                     raise ImportProblem("TEXT_LIMIT", f"Превышен лимит в {MAX_CHARS} извлечённых знаков.",

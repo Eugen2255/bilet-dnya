@@ -121,6 +121,7 @@ def show_today(
         JOIN rubrics AS r ON r.id = a.rubric_id
         LEFT JOIN attempts AS p ON p.assignment_id = a.id
         WHERE u.telegram_user_id = %s AND u.dm_chat_id = %s AND m.state = 'active'
+            AND (m.role = 'student' OR p.id IS NOT NULL)
             AND a.day = (statement_timestamp() AT TIME ZONE c.timezone)::date
             AND (%s::uuid IS NULL OR m.group_id = %s)
         ORDER BY a.course_id, CASE a.kind WHEN 'repeat' THEN 0 ELSE 1 END, t.ordinal
@@ -172,7 +173,7 @@ def prompt_receipt_pending(cursor: Cursor, event: StudyEvent, received_at: datet
             SELECT a.id, a.state, a.dm_message_id FROM assignments AS a
             JOIN memberships AS m ON m.id = a.member_id JOIN users AS u ON u.id = m.user_id
             JOIN courses AS c ON c.id = a.course_id
-            WHERE u.telegram_user_id = %s AND u.dm_chat_id = %s AND m.state = 'active'
+            WHERE u.telegram_user_id = %s AND u.dm_chat_id = %s AND m.state = 'active' AND m.role = 'student'
                 AND a.day = (%s::timestamptz AT TIME ZONE c.timezone)::date
         )
         SELECT %s::timestamptz + make_interval(secs => %s) > clock_timestamp()
@@ -202,7 +203,7 @@ def prompt_assignment(cursor: Cursor, event: StudyEvent, received_at: datetime) 
         FROM assignments AS a JOIN courses AS c ON c.id = a.course_id
         JOIN memberships AS m ON m.id = a.member_id JOIN users AS u ON u.id = m.user_id
         JOIN rubrics AS r ON r.id = a.rubric_id JOIN tickets AS t ON t.id = a.ticket_id
-        WHERE u.telegram_user_id = %s AND u.dm_chat_id = %s AND m.state = 'active'
+        WHERE u.telegram_user_id = %s AND u.dm_chat_id = %s AND m.state = 'active' AND m.role = 'student'
             AND c.state IN ('active', 'paused', 'closed') AND a.day < c.exam_date
             AND a.day = (%s::timestamptz AT TIME ZONE c.timezone)::date
             AND a.day = (to_timestamp(%s) AT TIME ZONE c.timezone)::date
@@ -228,7 +229,7 @@ def accept_answer(cursor: Cursor, update_id: int, event: StudyEvent, received_at
         SELECT a.id, a.state, r.state AS rubric_state FROM assignments AS a JOIN courses AS c ON c.id = a.course_id
         JOIN memberships AS m ON m.id = a.member_id JOIN users AS u ON u.id = m.user_id
         JOIN rubrics AS r ON r.id = a.rubric_id
-        WHERE u.telegram_user_id = %s AND u.dm_chat_id = %s AND m.state = 'active'
+        WHERE u.telegram_user_id = %s AND u.dm_chat_id = %s AND m.state = 'active' AND m.role = 'student'
             AND a.dm_message_id = %s AND c.state IN ('active', 'paused', 'closed') AND a.day < c.exam_date
             AND a.day = (%s::timestamptz AT TIME ZONE c.timezone)::date
         ORDER BY a.id LIMIT 1 FOR NO KEY UPDATE OF a
@@ -267,7 +268,7 @@ def choose_ticket(cursor: Cursor, event: StudyEvent, assignment_id: UUID) -> str
         JOIN memberships AS m ON m.id = a.member_id JOIN users AS u ON u.id = m.user_id
         JOIN rubrics AS r ON r.id = a.rubric_id
         WHERE a.id = %s AND u.telegram_user_id = %s AND u.dm_chat_id = %s AND m.state = 'active'
-            AND c.state = 'active'
+            AND m.role = 'student' AND c.state = 'active'
             AND a.day = (statement_timestamp() AT TIME ZONE c.timezone)::date
     """, (assignment_id, event.user_id, event.chat_id)).fetchone()
     if row is None:

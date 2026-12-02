@@ -80,6 +80,7 @@ class WorkerTests(unittest.TestCase):
         self.db.execute("DELETE FROM group_days WHERE course_id = %s AND day IN (%s, %s)",
                         (COURSE, DAY, DAY + timedelta(days=1)))
         self.db.execute("DELETE FROM assignments WHERE course_id = %s AND day = %s", (COURSE, DAY))
+        self.db.execute("DELETE FROM daily_portions WHERE course_id = %s AND day = %s", (COURSE, DAY))
         self.db.execute("DELETE FROM users WHERE telegram_user_id = 900000000025")
         self.db.execute("UPDATE users SET dm_chat_id = %s WHERE id = %s", (self.previous_chat, STUDENT))
 

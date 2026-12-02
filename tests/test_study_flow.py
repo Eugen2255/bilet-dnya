@@ -154,6 +154,43 @@ class StudyFlowTests(unittest.TestCase):
         """, (chosen,)).fetchone()
         self.assertEqual(attempt, {"body": "Ключ однозначно определяет строку.", "state": "answered"})
 
+    def test_promotion_disables_previously_issued_tickets(self):
+        self.message(STUDENT_CHAT, "/today")
+        choice = self.bot.messages[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        assignment_id = choice.removeprefix("ticket:")
+        self.callback(STUDENT_CHAT, choice)
+        earlier_id = len(self.bot.messages)
+        prompt_text = self.bot.messages[-1]["text"]
+        sent_at = int(datetime.now(timezone.utc).timestamp())
+        self.callback(STUDENT_CHAT, choice)
+        assignment = self.db.execute("SELECT member_id, dm_message_id FROM assignments WHERE id = %s",
+                                     (assignment_id,)).fetchone()
+        with self.db.cursor() as cursor:
+            enqueue_delivery(cursor, "test-study-prompt-before-promotion", "telegram_prompt",
+                             {"assignmentId": assignment_id})
+        member = assignment["member_id"]
+        self.addCleanup(self.db.execute, "UPDATE memberships SET role = 'student' WHERE id = %s", (member,))
+        self.db.execute("UPDATE memberships SET role = 'teacher' WHERE id = %s", (member,))
+
+        offset = len(self.bot.messages)
+        self.send_all()
+        self.callback(STUDENT_CHAT, choice)
+        self.assertEqual(len(self.bot.messages), offset)
+        self.assertIn("недоступен", self.bot.callbacks[-1]["text"])
+        self.message(STUDENT_CHAT, "/today")
+        self.assertEqual(self.bot.messages[-1]["text"], "На сегодня пока нет доступных билетов.")
+        for message_id in (assignment["dm_message_id"], earlier_id):
+            with self.subTest(message_id=message_id):
+                self.update(message={
+                    "chat": {"type": "private", "id": STUDENT_CHAT}, "from": {"id": STUDENT_CHAT},
+                    "text": "Первичный ключ уникален.",
+                    "reply_to_message": {"message_id": message_id, "from": {"id": 1, "is_bot": True},
+                                         "text": prompt_text, "date": sent_at},
+                })
+                self.assertIn("Задание недоступно", self.bot.messages[-1]["text"])
+        self.assertIsNone(self.db.execute("SELECT id FROM attempts WHERE assignment_id = %s",
+                                          (assignment_id,)).fetchone())
+
     def test_answer_and_result_recovery(self):
         self.message(STUDENT_CHAT, "/rating on")
         self.assertIn("может появиться", self.bot.messages[-1]["text"])

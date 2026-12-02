@@ -82,7 +82,7 @@ def open_assignment(cursor: Cursor, assignment_id: UUID) -> dict | None:
         JOIN courses AS c ON c.id = a.course_id JOIN users AS u ON u.id = m.user_id
         JOIN tickets AS t ON t.id = a.ticket_id JOIN rubrics AS r ON r.id = a.rubric_id
         WHERE a.id = %s AND a.state = 'open' AND m.state = 'active' AND u.dm_chat_id IS NOT NULL
-            AND c.state = 'active' AND r.state = 'approved'
+            AND m.role = 'student' AND c.state = 'active' AND r.state = 'approved'
             AND a.day = (statement_timestamp() AT TIME ZONE c.timezone)::date
     """, (assignment_id,)).fetchone()
 

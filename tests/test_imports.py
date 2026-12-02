@@ -39,6 +39,10 @@ def pdf_text(pages: int = 1) -> bytes:
         *[b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
           b"/Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>"] * pages,
     ]
+    return pdf_document(objects)
+
+
+def pdf_document(objects: list[bytes]) -> bytes:
     data = bytearray(b"%PDF-1.4\n")
     offsets = []
     for i, obj in enumerate(objects, 1):
@@ -50,6 +54,28 @@ def pdf_text(pages: int = 1) -> bytes:
         data.extend(f"{offset:010} 00000 n \n".encode())
     data.extend(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
     return bytes(data)
+
+
+def pdf_scan_with_footer(image: Image.Image, *, full_size: bool = True) -> bytes:
+    image_bytes = BytesIO()
+    image.save(image_bytes, "JPEG")
+    raster = image_bytes.getvalue()
+    transform = b"1000 0 0 300" if full_size else b"100 0 0 30"
+    content = b"q " + transform + b" 0 35 cm /Scan Do Q\nBT /F1 14 Tf 48 12 Td (Page 1) Tj ET"
+    form_content = b"/Raster Do"
+    return pdf_document([
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [5 0 R] /Count 1 >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        f"<< /Length {len(content)} >>\nstream\n".encode() + content + b"\nendstream",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1000 350]"
+        b" /Resources << /Font << /F1 3 0 R >> /XObject << /Scan 6 0 R >> >> /Contents 4 0 R >>",
+        b"<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /XObject << /Raster 7 0 R >> >> "
+        + f"/Length {len(form_content)} >>\nstream\n".encode() + form_content + b"\nendstream",
+        b"<< /Type /XObject /Subtype /Image /Filter /DCTDecode /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+        + f"/Width {image.width} /Height {image.height} /Length {len(raster)} >>\nstream\n".encode()
+        + raster + b"\nendstream",
+    ])
 
 
 def docx_text(
@@ -164,6 +190,18 @@ class ImportFormatTests(unittest.TestCase):
             self.extract("material.pdf", stream.getvalue())
         self.assertEqual((error.exception.code, error.exception.filename, error.exception.page),
                          ("UNREADABLE_FILE", "material.pdf", 2))
+
+    @unittest.skipUnless(shutil.which(os.getenv("TESSERACT_BIN", "tesseract")), "Requires Tesseract OCR")
+    def test_ocr_reads_scan_with_a_searchable_pdf_footer(self):
+        pages = self.extract("scan.pdf", pdf_scan_with_footer(scan()))
+        self.assertEqual(pages[0]["locator"], {"page": 1})
+        self.assertIn("primary key", pages[0]["text"].lower())
+
+    def test_pdf_small_image_does_not_trigger_ocr(self):
+        with patch("app.imports.documents.ocr") as ocr:
+            pages = self.extract("digital.pdf", pdf_scan_with_footer(scan(), full_size=False))
+        ocr.assert_not_called()
+        self.assertEqual(pages, [{"locator": {"page": 1}, "text": "Page 1"}])
 
     def test_pasted_control_characters_are_normalized(self):
         text = clean_pasted_text("Что такое\x0bпервичный ключ?\nРепли\x02кация?\x07")
