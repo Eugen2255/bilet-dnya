@@ -7,7 +7,7 @@ from psycopg import Cursor
 from psycopg.types.json import Jsonb
 
 from app.practice import ensure_portion
-from app.privacy import confirm_deletion, request_deletion
+from app.privacy import confirm_deletion, lock_digest_ratings, request_deletion
 from app.queue import enqueue_delivery
 from app.reviews import APPEAL_WINDOW, report_rubric, request_appeal
 from app.settings import settings
@@ -368,6 +368,8 @@ def set_rating(cursor: Cursor, update_id: int, event: StudyEvent) -> None:
         text = "Включить рейтинг — /rating on. Скрыть себя из будущих публикаций — /rating off."
     else:
         consent = event.text == "on"
+        # Wait for a digest being sent: from this reply on, publications follow the new choice.
+        lock_digest_ratings(cursor)
         result = cursor.execute("""
             UPDATE memberships AS m SET rank_opt_in = %s FROM users AS u
             WHERE m.user_id = u.id AND u.telegram_user_id = %s AND u.dm_chat_id = %s

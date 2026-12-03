@@ -1,6 +1,7 @@
 import os
 import sqlite3
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -17,11 +18,25 @@ def lock_account(cursor: Cursor, telegram_id: int) -> None:
 
 
 def lock_digest_ratings(cursor: Cursor, *, shared: bool = False) -> None:
-    """Keep digest snapshots and account deletion ordered through their commits."""
+    """Keep digest snapshots, digest sends, account deletion and rating consent ordered through their commits."""
     if shared:
         cursor.execute("SELECT pg_advisory_xact_lock_shared(76152401, 1)")
     else:
         cursor.execute("SELECT pg_advisory_xact_lock(76152401, 1)")
+
+
+@contextmanager
+def digest_ratings_held(connection: Connection) -> Iterator[None]:
+    """Hold the shared rating lock across a digest send, which spans several transactions and a Telegram call.
+
+    Account deletion and /rating take the lock exclusively. They wait for a send in progress, and a send
+    that starts after them reads the changed consent.
+    """
+    connection.execute("SELECT pg_advisory_lock_shared(76152401, 1)")
+    try:
+        yield
+    finally:
+        connection.execute("SELECT pg_advisory_unlock_shared(76152401, 1)")
 
 
 class LedgerMismatch(Exception):

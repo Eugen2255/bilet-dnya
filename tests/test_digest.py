@@ -10,10 +10,14 @@ from psycopg.types.json import Jsonb
 
 from app.ai.client import ModelError
 from app.ai.digest import DIGEST_JOB_TYPE, digest_candidates, enqueue_digest, handle_digest_note_job, select_note
+from app.privacy import erase_user
 from app.progress import group_stats
 from app.queue import claim_job
 from app.schedule import delivery_payload
 from app.telegram.delivery import ready_delivery
+from app.telegram.jobs import handle_reply_job
+from app.telegram.study import StudyEvent, set_rating
+from test_study_flow import FakeTelegram
 from test_worker import COURSE
 
 
@@ -74,10 +78,12 @@ class DigestJobTests(unittest.TestCase):
         """, (COURSE,)).fetchone()["id"]
         self.addCleanup(self.db.execute, "DELETE FROM rubrics WHERE id = %s", (self.rubric,))
 
-    def schedule(self, count=3, *, use_model=True):
+    def schedule(self, count=3, *, use_model=True, rating=None):
         summary = {"active": 3, "responded": count, "graded": count, "meanScore": 2,
                    "topics": [{"question": "Первичный ключ", "answers": count, "rubricIds": [str(self.rubric)],
                                "missingPoints": [{"label": "Уникальность", "count": count}]}]}
+        if rating is not None:
+            summary["rating"] = rating
         with self.db.transaction(), self.db.cursor() as cursor:
             row = cursor.execute("""
                 INSERT INTO group_days (course_id, day, state, summary) VALUES (%s, %s, 'summarized', %s)
@@ -109,6 +115,43 @@ class DigestJobTests(unittest.TestCase):
             text = ready_delivery(cursor, delivery).payload["text"]
         self.assertIn("Средний балл", text)
         self.assertNotIn("Типичная ошибка", text)
+
+    def test_rating_consent_and_deletion_wait_for_a_digest_being_sent(self):
+        telegram_id = 900000000097
+        user = self.db.execute("INSERT INTO users (telegram_user_id, dm_chat_id) VALUES (%s, %s) RETURNING id",
+                               (telegram_id, telegram_id)).fetchone()["id"]
+        self.addCleanup(self.db.execute, "DELETE FROM users WHERE id = %s", (user,))
+        member = self.db.execute("""
+            INSERT INTO memberships (group_id, user_id, role, alias, rank_opt_in)
+            VALUES (%s, %s, 'student', 'Частный псевдоним', true) RETURNING id
+        """, (self.course["group_id"], user)).fetchone()["id"]
+        self.db.execute("UPDATE telegram_send_limits SET next_send_at = clock_timestamp() WHERE chat_id IN (0, %s)",
+                        (self.course["telegram_chat_id"],))
+        self.schedule(count=2, rating=[{"memberId": str(member), "alias": "Частный псевдоним", "days": 1, "meanScore": 4}])
+        delivery = claim_job(self.db, ("deliver_digest",), 30)
+        url, test = os.environ["BILET_TEST_DATABASE_URL"], self
+
+        class SlowTelegram(FakeTelegram):
+            def send(self, payload):
+                # The text already names the member. Neither change may commit before Telegram answers.
+                with psycopg.connect(url, autocommit=True, row_factory=dict_row) as other:
+                    rating_off = StudyEvent("rating", telegram_id, telegram_id, text="off")
+                    for change in (lambda cursor: set_rating(cursor, 900000000098, rating_off),
+                                   lambda cursor: erase_user(cursor, user)):
+                        with test.assertRaises(psycopg.errors.LockNotAvailable), \
+                                other.transaction(), other.cursor() as cursor:
+                            cursor.execute("SET LOCAL lock_timeout = '100ms'")
+                            change(cursor)
+                return super().send(payload)
+
+        bot = SlowTelegram()
+        self.assertEqual(handle_reply_job(self.db, delivery, bot), "done")
+        self.assertIn("Частный псевдоним", bot.messages[0]["text"])
+        # The lock ends with the send.
+        with psycopg.connect(url, autocommit=True, row_factory=dict_row) as other, \
+                other.transaction(), other.cursor() as cursor:
+            cursor.execute("SET LOCAL lock_timeout = '1s'")
+            self.assertTrue(erase_user(cursor, user))
 
     def test_failure_releases_the_numeric_digest(self):
         group_day, _ = self.schedule()

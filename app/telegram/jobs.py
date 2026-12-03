@@ -5,7 +5,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from app.operations import mark_delivered, record_error
-from app.privacy import lock_account
+from app.privacy import digest_ratings_held, lock_account
 from app.queue import Job
 from app.telegram.api import BotAPI, TelegramError
 from app.telegram.delivery import ready_delivery
@@ -140,6 +140,14 @@ def handle_update_job(connection: Connection, job: Job, bot: BotAPI) -> str:
 
 
 def handle_reply_job(connection: Connection, job: Job, bot: BotAPI, *, pace: bool = False) -> str:
+    if job.type == "deliver_digest":
+        # The rating is read from consent before the send. Deletion and /rating off must not commit in between.
+        with digest_ratings_held(connection):
+            return send_reply(connection, job, bot, pace=pace)
+    return send_reply(connection, job, bot, pace=pace)
+
+
+def send_reply(connection: Connection, job: Job, bot: BotAPI, *, pace: bool) -> str:
     username = ""
     if job.type == "deliver_morning":
         try:
