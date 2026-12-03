@@ -14,6 +14,9 @@ from app.settings import settings
 from app.telegram.onboarding import mini_app_button, reply
 
 
+CALLBACK_ANSWER_WINDOW = timedelta(seconds=15)
+
+
 @dataclass(frozen=True)
 class StudyEvent:
     kind: str
@@ -353,8 +356,11 @@ def handle_study_event(cursor: Cursor, update_id: int, event: StudyEvent, receiv
                 reply(cursor, update_id, event.chat_id, message, slot="deleted")
             else:
                 message = "Подтверждение недоступно. Откройте /delete_me заново."
-        enqueue_delivery(cursor, f"telegram_callback:{update_id}", "telegram_callback",
-                         {"callback_query_id": event.callback_id, "text": message})
+        # Telegram no longer accepts an answer to a button press after about 15 seconds.
+        enqueue_delivery(cursor, f"telegram_callback:{update_id}", "telegram_callback", {
+            "callback_query_id": event.callback_id, "text": message,
+            "answerBefore": (received_at + CALLBACK_ANSWER_WINDOW).isoformat(),
+        })
 
 
 def set_rating(cursor: Cursor, update_id: int, event: StudyEvent) -> None:

@@ -115,3 +115,44 @@ class RubricRetryTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], "STALE_RUBRIC")
         self.assertEqual(self.latest_rubric()["version"], 2)
         self.assertEqual(self.latest_rubric()["answer"], "Уточнённый ответ.")
+
+    def test_complete_draft_without_sources_gains_citations_and_keeps_its_text(self):
+        points = [{"id": f"p{i}", "text": text, "citation": None} for i, text in enumerate(
+            ("Однозначно определяет строку.", "Значения уникальны.", "Не допускает NULL."), 1)]
+        saved = update_rubric(self.db, self.ticket_id, EDITOR, base_version=1, answer=SAVED_ANSWER,
+                              points=points, approve=False)
+        self.assertEqual((saved["version"], saved["sourceStatus"]), (2, "unsourced"))
+        course_id = self.db.execute("SELECT course_id FROM tickets WHERE id = %s", (self.ticket_id,)).fetchone()["course_id"]
+        # Without material fragments there is nothing to cite.
+        first = request_rubric_generation(self.db, self.ticket_id, EDITOR, 2)
+        job = claim_job(self.db, (REGENERATE_JOB_TYPE,), 60)
+        self.assertEqual(handle_regenerate_job(self.db, job, suggest=lambda _: self.fail("no model call")), "failed")
+        self.assertEqual(read_rubric_generation(self.db, self.ticket_id, UUID(first["jobId"]))["error"]["code"],
+                         "NO_SOURCE_FOUND")
+
+        source = self.db.execute("""
+            INSERT INTO sources (course_id, import_id, ordinal, kind, filename, sha256, pages)
+            VALUES (%s, %s, 1, 'material', 'lecture.txt', repeat('b', 64), '[]') RETURNING id
+        """, (course_id, self.import_id)).fetchone()["id"]
+        body = "Первичный ключ однозначно определяет строку. Его значения уникальны и не допускают NULL."
+        chunk = self.db.execute("""
+            INSERT INTO chunks (source_id, course_id, ordinal, locator, body)
+            VALUES (%s, %s, 1, '{"page": 1}', %s) RETURNING id
+        """, (source, course_id, body)).fetchone()["id"]
+        answer = json.dumps({"points": [
+            {"id": "p1", "citation": {"chunkId": str(chunk), "quote": "однозначно определяет строку"}},
+            {"id": "p2", "citation": {"chunkId": str(chunk), "quote": "значения уникальны"}},
+            # A quote that is not in the fragment is dropped.
+            {"id": "p3", "citation": {"chunkId": str(chunk), "quote": "никогда не бывает пустым"}},
+            {"id": "p9", "text": "Лишний критерий", "citation": None},
+        ]}, ensure_ascii=False)
+        self.assertEqual(request_rubric_generation(self.db, self.ticket_id, EDITOR, 2)["status"], "queued")
+        job = claim_job(self.db, (REGENERATE_JOB_TYPE,), 60)
+        self.assertEqual(handle_regenerate_job(self.db, job, suggest=lambda _: answer, model="qwen-test"), "done")
+        rubric = self.latest_rubric()
+        self.assertEqual((rubric["version"], rubric["answer"]), (3, SAVED_ANSWER))
+        self.assertEqual([point["text"] for point in rubric["points"]], [point["text"] for point in points])
+        self.assertEqual([point["citation"] for point in rubric["points"]], [
+            {"chunkId": str(chunk), "quote": "однозначно определяет строку"},
+            {"chunkId": str(chunk), "quote": "значения уникальны"}, None,
+        ])

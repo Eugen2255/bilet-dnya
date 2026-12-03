@@ -20,7 +20,7 @@ from app.imports.service import handle_import_job
 from app.main import app
 from app.miniapp.courses import first_publication
 from app.miniapp.errors import ApiError
-from app.miniapp.security import verify_init_data
+from app.miniapp.security import verify_init_data, web_origin
 from app.queue import claim_job
 from app.rubrics.generation import handle_index_job, handle_rubric_job
 from app.telegram.jobs import handle_update_job
@@ -177,8 +177,11 @@ class MiniAppTests(unittest.TestCase):
             self.assertEqual(recovered.get("/v1/groups").status_code, 200)
 
     def test_session_token_header_works_without_the_cookie(self):
-        login = self.client().post("/v1/auth/telegram", headers={"Origin": ORIGIN},
-                                   json={"initData": signed_data(ADMIN, datetime.now(timezone.utc))})
+        owner = self.client()
+        # A default port in MINI_APP_URL matches the Origin a browser sends, which omits it.
+        with patch.dict(os.environ, {"MINI_APP_URL": ORIGIN + ":443/app/"}):
+            login = owner.post("/v1/auth/telegram", headers={"Origin": ORIGIN},
+                               json={"initData": signed_data(ADMIN, datetime.now(timezone.utc))})
         self.assertEqual(login.status_code, 200, login.text)
         token, csrf = login.json()["sessionToken"], login.json()["csrfToken"]
         # Telegram Web runs the Mini App in a cross-site iframe, where the browser drops the cookie.
@@ -187,6 +190,8 @@ class MiniAppTests(unittest.TestCase):
         bearer = {"Authorization": "Bearer " + token}
         self.assertEqual(iframe.get("/v1/groups", headers=bearer).json()["items"][0]["role"], "organizer")
         self.check_error(iframe.get("/v1/groups", headers={"Authorization": "Basic " + token}), 401, "AUTH_EXPIRED")
+        # Basic credentials of a protecting proxy are not ours and leave the cookie session working.
+        self.assertEqual(owner.get("/v1/groups", headers={"Authorization": "Basic dXNlcjpwYXNz"}).status_code, 200)
         self.check_error(iframe.post(f"/v1/groups/{self.group}/courses", headers={**bearer, "Origin": ORIGIN},
                                      json={"title": "Базы данных"}), 403, "FORBIDDEN")
         created = iframe.post(f"/v1/groups/{self.group}/courses",
@@ -429,3 +434,13 @@ class MiniAppTests(unittest.TestCase):
             SELECT count(*) AS count FROM action_tokens
             WHERE group_id = %s AND kind = 'teacher' AND consumed_at IS NOT NULL
         """, (self.group,)).fetchone()["count"], 1)
+
+
+class OriginTests(unittest.TestCase):
+    def test_configured_address_is_compared_as_a_browser_origin(self):
+        self.assertEqual(web_origin("https://Example.org:443/app/"), "https://example.org")
+        self.assertEqual(web_origin("http://localhost:80/"), "http://localhost")
+        self.assertEqual(web_origin("https://example.org:8443/app/"), "https://example.org:8443")
+        self.assertEqual(web_origin("http://[::1]:8000/"), "http://[::1]:8000")
+        for broken in ("ftp://example.org/", "https://example.org:99999/", "https:///app/", ""):
+            self.assertIsNone(web_origin(broken), broken)

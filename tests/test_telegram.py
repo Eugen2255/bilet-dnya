@@ -2,7 +2,7 @@ import json
 import os
 import socket
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from itertools import count
 from unittest.mock import patch
@@ -17,8 +17,9 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from app.main import app
-from app.queue import claim_job, enqueue_delivery
+from app.queue import Job, claim_job, enqueue_delivery
 from app.telegram.api import BotAPI, TelegramError
+from app.telegram.delivery import ready_delivery
 from app.telegram.jobs import handle_reply_job, handle_update_job
 from app.telegram.onboarding import INVALID_LINK, NOT_MEMBER, token_hash
 from app.telegram.webhook import MAX_UPDATE_BYTES, Update, telegram_webhook
@@ -310,3 +311,20 @@ class OnboardingTests(unittest.TestCase):
         restored = self.queue_reply("restored", GROUP_CHAT)
         self.assertEqual(handle_reply_job(self.db, restored, self.bot), "done")
         self.assertEqual([message["chat_id"] for message in self.bot.messages], [GROUP_CHAT])
+
+
+
+class CallbackAnswerTests(unittest.TestCase):
+    def test_late_answer_is_dropped_and_its_deadline_is_not_sent(self):
+        now = datetime.now(timezone.utc)
+
+        def outbound(**extra):
+            job = Job(uuid4(), "telegram_callback", {"callback_query_id": "1", "text": "Готово", **extra}, now)
+            return ready_delivery(None, job)
+
+        self.assertEqual(outbound(answerBefore=(now + timedelta(seconds=10)).isoformat()).payload,
+                         {"callback_query_id": "1", "text": "Готово"})
+        self.assertIsNone(outbound(answerBefore=(now - timedelta(seconds=1)).isoformat()))
+        self.assertIsNone(outbound(answerBefore="later"))
+        # Answers queued before the deadline was recorded are still sent.
+        self.assertEqual(outbound().payload, {"callback_query_id": "1", "text": "Готово"})

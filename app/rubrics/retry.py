@@ -9,12 +9,13 @@ from app.ai.client import ModelError
 from app.imports.errors import ImportProblem
 from app.imports.service import finish_job, lease_is_current
 from app.queue import Job
-from app.rubrics.drafts import RUBRIC_PROMPT_VERSION, generate_draft
+from app.rubrics.drafts import RUBRIC_PROMPT_VERSION, cite_points, generate_draft
 from app.rubrics.generation import defer_generation, find_chunks
 
 
 REGENERATE_JOB_TYPE = "regenerate_rubric"
 STALE_DRAFT = "STALE_RUBRIC"
+NO_SOURCE = "NO_SOURCE_FOUND"
 
 
 def read_ticket(cursor: Cursor, ticket_id: UUID, member_id: UUID, *, lock: bool = False) -> dict | None:
@@ -29,14 +30,20 @@ def read_ticket(cursor: Cursor, ticket_id: UUID, member_id: UUID, *, lock: bool 
     return cursor.execute(query, (ticket_id, member_id)).fetchone()
 
 
+def is_incomplete(rubric: dict) -> bool:
+    return not rubric["answer"].strip() or len(rubric["points"]) < 3
+
+
 def current_incomplete_rubric(cursor: Cursor, ticket_id: UUID, base_version: int) -> dict | None:
+    """The latest draft if generation can still add to it: missing parts or criteria without a source."""
     rubric = cursor.execute("""
-        SELECT version, state, answer, points FROM rubrics
+        SELECT version, state, answer, points, source_status FROM rubrics
         WHERE ticket_id = %s ORDER BY version DESC LIMIT 1
     """, (ticket_id,)).fetchone()
     if rubric is None or rubric["version"] != base_version or rubric["state"] != "draft":
         return None
-    return rubric if not rubric["answer"].strip() or len(rubric["points"]) < 3 else None
+    # A complete draft without sources can gain citations, for example after a failed verbatim check.
+    return rubric if is_incomplete(rubric) or rubric["source_status"] == "unsourced" else None
 
 
 def request_rubric_generation(
@@ -88,6 +95,8 @@ def read_rubric_generation(connection: Connection, ticket_id: UUID, job_id: UUID
     messages = {
         STALE_DRAFT: "Билет изменился. Обновите страницу, чтобы увидеть последнюю версию эталона.",
         "MODEL_NOT_CONFIGURED": "Модель генерации пока недоступна.",
+        NO_SOURCE: "В материалах курса не нашлось дословных цитат для пунктов. "
+                   "Добавьте цитаты вручную или загрузите материалы и повторите поиск.",
     }
     return {"status": "failed", "error": {
         "code": code, "message": messages.get(code, "Не удалось подготовить эталон. Повторите генерацию."),
@@ -125,6 +134,18 @@ def fill_missing(saved: dict, generated: dict) -> dict:
     }
 
 
+def find_sources(question: str, saved: dict, chunks: list[dict], suggest: Callable) -> dict:
+    if not chunks:
+        raise ModelError(NO_SOURCE, retryable=False)
+    points = cite_points(question, saved["answer"], saved["points"], chunks, suggest)
+    if points == saved["points"]:
+        raise ModelError(NO_SOURCE, retryable=False)
+    return {
+        "answer": saved["answer"], "points": points,
+        "sourceStatus": "sourced" if all(point["citation"] for point in points) else "unsourced",
+    }
+
+
 def handle_regenerate_job(
     connection: Connection, job: Job, *,
     suggest: Callable[[list[dict[str, str]]], str] | None = None,
@@ -152,11 +173,14 @@ def handle_regenerate_job(
 
     draft, problem = None, None
     try:
-        generated = generate_draft(ticket["question"], chunks, suggest,
-                                   reference=saved["answer"].strip() or None,
-                                   existing_criteria=[point["text"] for point in saved["points"]],
-                                   clarify=True)
-        draft = fill_missing(saved, generated)
+        if is_incomplete(saved):
+            generated = generate_draft(ticket["question"], chunks, suggest,
+                                       reference=saved["answer"].strip() or None,
+                                       existing_criteria=[point["text"] for point in saved["points"]],
+                                       clarify=True)
+            draft = fill_missing(saved, generated)
+        else:
+            draft = find_sources(ticket["question"], saved, chunks, suggest)
     except ModelError as error:
         problem = error
 

@@ -502,10 +502,13 @@ function rubricEditor(ticket, refresh, canGenerate, version) {
         }
     };
     fields.append(make("div", "row", action("Сохранить правки", () => save(false)), action("Утвердить эталон", () => save(true), "primary")));
-    if (canGenerate && !ticket.approvedVersion && incomplete) {
+    // A complete draft without sources can still look for verbatim citations of its criteria.
+    const unsourced = !incomplete && saved.sourceStatus === "unsourced";
+    if (canGenerate && !ticket.approvedVersion && (incomplete || unsourced)) {
         const status = make("p", "muted");
         status.setAttribute("role", "status");
-        const generate = action(hasAnswer ? "Сгенерировать критерии" : "Сгенерировать ответ и критерии", async () => {
+        const title = unsourced ? "Найти источники" : hasAnswer ? "Сгенерировать критерии" : "Сгенерировать ответ и критерии";
+        const generate = action(title, async () => {
             if (renderToken !== version || fields.disabled)
                 return;
             if (!conflict.hidden)
@@ -513,7 +516,7 @@ function rubricEditor(ticket, refresh, canGenerate, version) {
             if (card.dirty)
                 throw new Error("Сохраните правки перед генерацией.");
             fields.disabled = true;
-            status.textContent = "Готовим эталон…";
+            status.textContent = unsourced ? "Ищем цитаты в материалах…" : "Готовим эталон…";
             const path = "/tickets/" + ticket.id + "/rubric";
             try {
                 const job = await api(path + "/generate", {

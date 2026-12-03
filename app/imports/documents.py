@@ -1,3 +1,4 @@
+import lzma
 import math
 import os
 import re
@@ -75,7 +76,8 @@ def detect_format(filename: str, data: bytes) -> str:
     return actual
 
 
-def read_pages(filename: str, data: bytes, *, deadline: float) -> list[dict]:
+def read_pages(filename: str, data: bytes, *, deadline: float, warnings: list[str] | None = None) -> list[dict]:
+    """Extract text by page or paragraph. Problems the organizer should check are added to warnings."""
     kind = detect_format(filename, data)
     if kind == "txt":
         pages = data.decode("utf-8-sig").split("\f")
@@ -84,7 +86,7 @@ def read_pages(filename: str, data: bytes, *, deadline: float) -> list[dict]:
     elif kind == "docx":
         result = read_docx(filename, data)
     elif kind == "pdf":
-        result = read_pdf(filename, data, deadline)
+        result = read_pdf(filename, data, deadline, warnings if warnings is not None else [])
     else:
         result = [page_record("page", 1, read_image(filename, data, deadline))]
     if not result:
@@ -256,8 +258,8 @@ def read_docx(filename: str, data: bytes) -> list[dict]:
             styles = (xml.fromstring(archive.read("word/styles.xml"))
                       if "word/styles.xml" in members else Element("styles"))
     # A damaged entry raises zlib.error, a truncated one EOFError and an unknown compression NotImplementedError.
-    except (BadZipFile, OSError, KeyError, RuntimeError, EOFError, NotImplementedError, zlib.error,
-            xml.ParseError, DefusedXmlException):
+    except (BadZipFile, OSError, KeyError, RuntimeError, EOFError, NotImplementedError, zlib.error, lzma.LZMAError,
+            UnicodeDecodeError, xml.ParseError, DefusedXmlException):
         raise ImportProblem("UNREADABLE_FILE", "Не удалось прочитать DOCX.", filename=filename) from None
 
     explicit = sum(node.get(W + "type") == "page" for node in root.iter(W + "br")) + docx_paragraph_breaks(root, styles)
@@ -302,8 +304,9 @@ def has_page_scan(page: pdfium.PdfPage) -> bool:
     return False
 
 
-def read_pdf(filename: str, data: bytes, deadline: float) -> list[dict]:
+def read_pdf(filename: str, data: bytes, deadline: float, warnings: list[str]) -> list[dict]:
     section = None
+    unrecognized = []
     try:
         with closing(pdfium.PdfDocument(data)) as pdf:
             check_page_count(len(pdf), filename)
@@ -325,8 +328,15 @@ def read_pdf(filename: str, data: bytes, deadline: float) -> list[dict]:
                         if max(width, height) * scale > 12_000:
                             scale = 12_000 / max(width, height)
                         # A caption beside a photo is readable text, so OCR that finds nothing keeps it.
-                        with closing(page.render(scale=scale)) as bitmap:
-                            recognized = ocr(bitmap.to_pil(), filename, section, deadline, required=not text)
+                        # A page that already has text also keeps it when OCR fails, with a warning.
+                        try:
+                            with closing(page.render(scale=scale)) as bitmap:
+                                recognized = ocr(bitmap.to_pil(), filename, section, deadline, required=not text)
+                        except ImportProblem as problem:
+                            if not text or problem.code not in {"OCR_TIMEOUT", "OCR_FAILED"}:
+                                raise
+                            recognized = ""
+                            unrecognized.append(section)
                         if len(recognized) > len(text):
                             text = recognized
                 total += len(text)
@@ -334,6 +344,10 @@ def read_pdf(filename: str, data: bytes, deadline: float) -> list[dict]:
                     raise ImportProblem("TEXT_LIMIT", f"Превышен лимит в {MAX_CHARS} извлечённых знаков.",
                                         filename=filename, page=section)
                 rows.append({"locator": {"page": section}, "text": text})
+            if unrecognized:
+                pages = ", ".join(map(str, unrecognized[:10])) + (" и другие" if len(unrecognized) > 10 else "")
+                warnings.append(f"{filename}: не удалось распознать изображение на страницах {pages}. "
+                                "Сохранён только текстовый слой. Проверьте эти страницы.")
             return rows
     except (pdfium.PdfiumError, ValueError, OSError):
         raise ImportProblem("UNREADABLE_FILE", "Не удалось прочитать PDF.", filename=filename, page=section) from None

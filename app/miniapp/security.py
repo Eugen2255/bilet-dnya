@@ -101,11 +101,9 @@ def session_from_request(
 ) -> Session:
     # Telegram Web runs the Mini App in a cross-site iframe, where browsers drop the cookie.
     # The client therefore sends the token in a header. The cookie serves clients that predate it.
-    if authorization is not None:
-        scheme, _, token = authorization.partition(" ")
-        token = token if scheme.lower() == "bearer" else None
-    else:
-        token = cookie
+    # Another scheme, such as Basic from a protecting proxy, is not ours and leaves the cookie in effect.
+    scheme, _, bearer = (authorization or "").partition(" ")
+    token = bearer if scheme.lower() == "bearer" else cookie
     if not token or len(token) > 100:
         raise ApiError("AUTH_EXPIRED", "Откройте приложение заново из Telegram.", 401)
     row = db.execute("""
@@ -120,13 +118,26 @@ def session_from_request(
 Reader = Annotated[Session, Depends(session_from_request)]
 
 
+def web_origin(url: str) -> str | None:
+    """Serialize a URL's origin as browsers send it: lowercase host and no default port."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        return None
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    default = 443 if parts.scheme == "https" else 80
+    return f"{parts.scheme}://{host}" + (f":{port}" if port not in (None, default) else "")
+
+
 def check_origin(request: Request) -> None:
     configured = os.getenv("MINI_APP_URL", "")
-    origin = urlsplit(configured or str(request.base_url))
-    if (origin.scheme not in {"http", "https"} or not origin.netloc
-            or (not configured and origin.hostname not in {"localhost", "127.0.0.1", "::1"})):
+    expected = web_origin(configured or str(request.base_url))
+    if expected is None or (not configured and urlsplit(expected).hostname not in {"localhost", "127.0.0.1", "::1"}):
         raise ApiError("SERVICE_UNAVAILABLE", "Адрес Mini App не настроен.", 503)
-    if request.headers.get("origin") != f"{origin.scheme}://{origin.netloc}":
+    if request.headers.get("origin") != expected:
         raise ApiError("FORBIDDEN", "Запрос пришёл с другого сайта.", 403)
 
 

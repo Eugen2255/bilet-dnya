@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import UUID
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_LZMA, ZipFile
 
 import psycopg
 from PIL import Image, ImageDraw, ImageFont
@@ -219,6 +219,51 @@ class ImportFormatTests(unittest.TestCase):
             self.extract("blank.pdf", stream.getvalue())
         self.assertEqual((error.exception.code, error.exception.page), ("UNREADABLE_FILE", 1))
 
+    def test_pdf_caption_survives_ocr_timeout_and_failure_with_a_warning(self):
+        photo = Image.new("RGB", (1000, 300), "white")
+        for failure in (subprocess.TimeoutExpired(["tesseract"], 1), OSError("tesseract is missing")):
+            warnings = []
+            with self.subTest(failure=type(failure).__name__), \
+                    patch("app.imports.documents.subprocess.run", side_effect=failure):
+                pages = read_pages("slides.pdf", pdf_scan_with_footer(photo), deadline=time.monotonic() + 25,
+                                   warnings=warnings)
+                self.assertEqual(pages, [{"locator": {"page": 1}, "text": "Page 1"}])
+                self.assertEqual(warnings, ["slides.pdf: не удалось распознать изображение на страницах 1. "
+                                            "Сохранён только текстовый слой. Проверьте эти страницы."])
+        # Without a text layer the page has nothing to keep, so the file still fails.
+        stream = BytesIO()
+        photo.save(stream, "PDF")
+        with patch("app.imports.documents.subprocess.run", side_effect=subprocess.TimeoutExpired(["tesseract"], 1)), \
+                self.assertRaises(ImportProblem) as error:
+            self.extract("scan.pdf", stream.getvalue())
+        self.assertEqual(error.exception.code, "OCR_TIMEOUT")
+
+    def test_docx_with_bad_name_encoding_or_lzma_data_is_reported_as_docx(self):
+        def damaged(data: bytes, find: bytes, replace: bytes) -> bytes:
+            self.assertIn(find, data)
+            return data.replace(find, replace)
+
+        # A name flagged as UTF-8 that does not decode raises UnicodeDecodeError inside zipfile.
+        stream = BytesIO()
+        with ZipFile(BytesIO(docx_text())) as source, ZipFile(stream, "w") as target:
+            for item in source.infolist():
+                target.writestr(item, source.read(item))
+            target.writestr("word/é.xml", "<x/>")
+        names = damaged(stream.getvalue(), "word/é.xml".encode(), b"word/\xff\xfe.xml")
+        # A damaged LZMA stream raises lzma.LZMAError.
+        stream = BytesIO()
+        with ZipFile(BytesIO(docx_text("<w:p><w:r><w:t>" + "Ключ " * 400 + "</w:t></w:r></w:p>"))) as source, \
+                ZipFile(stream, "w", compression=ZIP_LZMA) as target:
+            for item in source.infolist():
+                target.writestr(item.filename, source.read(item))
+        data = bytearray(stream.getvalue())
+        start = data.index(b"word/document.xml") + len("word/document.xml") + 40
+        data[start:start + 32] = b"\x00" * 32
+        for name, payload in (("names.docx", names), ("lzma.docx", bytes(data))):
+            with self.subTest(name=name), self.assertRaises(ImportProblem) as error:
+                self.extract(name, payload)
+            self.assertEqual((error.exception.code, str(error.exception)), ("UNREADABLE_FILE", "Не удалось прочитать DOCX."))
+
     def test_pasted_control_characters_are_normalized(self):
         text = clean_pasted_text("Что такое\x0bпервичный ключ?\nРепли\x02кация?\x07")
         self.assertEqual(text, "Что такое\nпервичный ключ?\nРепликация?")
@@ -311,6 +356,9 @@ class ImportFormatTests(unittest.TestCase):
                     self.assertRaises(ImportProblem) as error:
                 extract_all(storage, import_id, [ref])
         self.assertEqual((error.exception.code, error.exception.filename), ("UNREADABLE_FILE", "scan.png"))
+        # The organizer sees a plain message. The exception type goes to operation_errors.
+        self.assertEqual(error.exception.cause, "PARSER_STRUCT_ERROR")
+        self.assertNotIn("cause", error.exception.detail())
 
     def test_bullet_only_questions_remain_separate(self):
         questions, _, used = draft_questions("- Что такое ключ?\n• Что такое транзакция?", "questions.txt")
@@ -501,6 +549,57 @@ class ImportFormatTests(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("BILET_TEST_DATABASE_URL"), "Requires a seeded test PostgreSQL")
 class ImportJobTests(unittest.TestCase):
+    def test_failures_reach_operation_errors_and_retries_are_capped(self):
+        def errors(db, job):
+            return db.execute("SELECT provider, code FROM operation_errors WHERE job_id = %s ORDER BY id",
+                              (job.id,)).fetchall()
+
+        with psycopg.connect(os.environ["BILET_TEST_DATABASE_URL"], autocommit=True) as db, TemporaryDirectory() as temp:
+            storage = Path(temp) / "uploads"
+            with db.transaction(force_rollback=True):
+                cases = [
+                    ("parser", patch("app.imports.service.read_pages", side_effect=struct.error("bad chunk")),
+                     "UNREADABLE_FILE", "PARSER_STRUCT_ERROR"),
+                    # An unexpected error after parsing fails at once instead of leaving the import in processing.
+                    ("draft", patch("app.imports.service.draft_document_questions", side_effect=IndexError("bug")),
+                     "IMPORT_FAILED", "PARSER_INDEX_ERROR"),
+                    ("user", patch("app.imports.service.read_pages",
+                                   side_effect=ImportProblem("TEXT_LIMIT", "Много текста.", filename="questions.txt")),
+                     "TEXT_LIMIT", "TEXT_LIMIT"),
+                ]
+                for key, failure, code, recorded in cases:
+                    with self.subTest(case=key):
+                        imported = create_import(db, COURSE, EDITOR, f"failure-{key}", storage=storage,
+                                                 question_text="Что такое ключ?")
+                        job = claim_job(db, (IMPORT_JOB_TYPE,), 60)
+                        with failure:
+                            self.assertEqual(handle_import_job(db, job, storage), "failed")
+                        self.assertEqual(read_import(db, UUID(imported["importId"]), EDITOR)["error"]["code"], code)
+                        self.assertEqual(errors(db, job), [("import", recorded)])
+
+                # A worker killed during parsing leaves the lease to expire. The fourth claim gives up.
+                imported = create_import(db, COURSE, EDITOR, "failure-crash", storage=storage,
+                                         question_text="Что такое ключ?")
+                job = claim_job(db, (IMPORT_JOB_TYPE,), 60)
+                db.execute("UPDATE jobs SET tries = 4 WHERE id = %s", (job.id,))
+                self.assertEqual(handle_import_job(db, job, storage), "failed")
+                view = read_import(db, UUID(imported["importId"]), EDITOR)
+                self.assertEqual((view["status"], view["error"]["code"]), ("failed", "IMPORT_FAILED"))
+                self.assertEqual(errors(db, job), [("import", "IMPORT_ATTEMPTS_EXHAUSTED")])
+                self.assertFalse((storage / imported["importId"]).exists())
+
+                # An OCR failure on a page with a text layer reaches the organizer as a warning.
+                slides = Upload("slides.pdf", pdf_scan_with_footer(Image.new("RGB", (1000, 300), "white")))
+                imported = create_import(db, COURSE, EDITOR, "ocr-warning", storage=storage,
+                                         question_text="Что такое ключ?", materials=(slides,))
+                job = claim_job(db, (IMPORT_JOB_TYPE,), 60)
+                with patch("app.imports.documents.subprocess.run", side_effect=OSError("tesseract is missing")):
+                    self.assertEqual(handle_import_job(db, job, storage), "done")
+                view = read_import(db, UUID(imported["importId"]), EDITOR)
+                self.assertEqual(view["status"], "review")
+                self.assertIn("slides.pdf: не удалось распознать изображение на страницах 1. "
+                              "Сохранён только текстовый слой. Проверьте эти страницы.", view["warnings"])
+
     def test_word_list_import_reaches_review_with_16_questions(self):
         with psycopg.connect(os.environ["BILET_TEST_DATABASE_URL"], autocommit=True) as db, TemporaryDirectory() as temp:
             storage = Path(temp) / "uploads"

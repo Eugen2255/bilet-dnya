@@ -44,7 +44,18 @@ def ready_delivery(cursor: Cursor, job: Job, username: str = "") -> Outbound | N
             payload = {key: value for key, value in payload.items() if key != "courseIds"}
         return Outbound(payload)
     if job.type == "telegram_callback":
-        return Outbound(payload) if isinstance(payload.get("callback_query_id"), str) else None
+        if not isinstance(payload.get("callback_query_id"), str):
+            return None
+        if "answerBefore" in payload:
+            # A late answer is refused by Telegram and would only add an error record.
+            try:
+                deadline = datetime.fromisoformat(payload["answerBefore"])
+            except (TypeError, ValueError):
+                return None
+            if deadline.tzinfo is None or deadline <= datetime.now(timezone.utc):
+                return None
+            payload = {key: value for key, value in payload.items() if key != "answerBefore"}
+        return Outbound(payload)
     try:
         if job.type == "deliver_answer_ack":
             attempt_id = UUID(payload["attemptId"])

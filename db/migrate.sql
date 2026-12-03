@@ -123,5 +123,12 @@ SELECT NOT EXISTS (
     \ir migrations/013_privacy_ledger_binding.sql
     INSERT INTO schema_migrations (version) VALUES ('013_privacy_ledger_binding');
 \endif
+SELECT NOT EXISTS (
+    SELECT FROM schema_migrations WHERE version = '014_import_errors'
+) AS apply_014_import_errors \gset
+\if :apply_014_import_errors
+    \ir migrations/014_import_errors.sql
+    INSERT INTO schema_migrations (version) VALUES ('014_import_errors');
+\endif
 
 COMMIT;

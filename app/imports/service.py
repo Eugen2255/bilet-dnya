@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -24,6 +25,9 @@ from app.settings import settings
 logger = logging.getLogger(__name__)
 IMPORT_JOB_TYPE = "parse_import"
 IMPORT_LEASE_SECONDS = MAX_IMPORT_SECONDS + 60
+# A worker killed while parsing, for example by running out of memory, would otherwise retry for 24 hours.
+MAX_IMPORT_TRIES = 3
+IMPORT_FAILED = {"code": "IMPORT_FAILED", "message": "Не удалось обработать файлы. Загрузите их заново или вставьте текст."}
 MAX_MATERIALS = settings.imports.max_materials
 
 
@@ -143,7 +147,19 @@ def finish_job(cursor: Cursor, job: Job, state: str, result: dict) -> str:
     return state
 
 
+def exception_code(error: Exception) -> str:
+    """A stable operation_errors code for an unexpected exception, such as PARSER_STRUCT_ERROR."""
+    kind = type(error)
+    module = kind.__module__.split(".")[0]
+    name = kind.__name__ if module == "builtins" else f"{module}_{kind.__name__}"
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).upper()
+    return ("PARSER_" + re.sub(r"[^A-Z0-9]+", "_", words).strip("_"))[:64]
+
+
 def handle_import_job(connection: Connection, job: Job, storage: Path, *, suggest=None, model: str | None = None) -> str:
+    # Imported here: app.operations imports this module.
+    from app.operations import record_error
+
     try:
         import_id = UUID(job.payload["importId"])
     except (TypeError, AttributeError, KeyError, ValueError):
@@ -153,25 +169,46 @@ def handle_import_job(connection: Connection, job: Job, storage: Path, *, sugges
     with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
         if not lease_is_current(cursor, job):
             return "lease_lost"
-        row = cursor.execute("""
-            UPDATE imports SET state = 'processing' WHERE id = %s AND state IN ('queued', 'processing')
-                AND upload_refs IS NOT NULL AND uploads_expire_at > clock_timestamp()
-            RETURNING course_id, upload_refs
-        """, (import_id,)).fetchone()
-        if row is None:
-            return finish_job(cursor, job, "done", {"skipped": "import_unavailable"})
+        tries = cursor.execute("SELECT tries FROM jobs WHERE id = %s", (job.id,)).fetchone()["tries"]
+        exhausted = tries > MAX_IMPORT_TRIES
+        if exhausted:
+            cursor.execute("""
+                UPDATE imports SET state = 'failed', error = %s, upload_refs = NULL
+                WHERE id = %s AND state IN ('queued', 'processing')
+            """, (Jsonb(IMPORT_FAILED), import_id))
+            record_error(cursor, job.id, "import", "IMPORT_ATTEMPTS_EXHAUSTED")
+            finish_job(cursor, job, "failed", {"error": "IMPORT_ATTEMPTS_EXHAUSTED"})
+        else:
+            row = cursor.execute("""
+                UPDATE imports SET state = 'processing' WHERE id = %s AND state IN ('queued', 'processing')
+                    AND upload_refs IS NOT NULL AND uploads_expire_at > clock_timestamp()
+                RETURNING course_id, upload_refs
+            """, (import_id,)).fetchone()
+            if row is None:
+                return finish_job(cursor, job, "done", {"skipped": "import_unavailable"})
+    if exhausted:
+        discard_uploads(storage, import_id)
+        return "failed"
 
-    records, questions, warnings, model_used, error = [], [], [], False, None
+    records, questions, warnings, model_used, error, cause = [], [], [], False, None, None
     try:
         records = extract_all(storage, import_id, row["upload_refs"])
         document = records[0]
         questions, warnings, model_used = draft_document_questions(document["pages"], document["filename"], suggest)
+        warnings = [*warnings, *(warning for record in records for warning in record["warnings"])]
     except ImportProblem as problem:
-        error = problem.detail()
+        error, cause = problem.detail(), problem.cause or problem.code
+    except Exception as failure:
+        # Retrying the same files would fail the same way. Report it to the organizer and the operator.
+        logger.warning("Unexpected %s.%s while preparing an import",
+                       type(failure).__module__, type(failure).__name__)
+        error, cause = IMPORT_FAILED, exception_code(failure)
 
     with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
         if not lease_is_current(cursor, job):
             return "lease_lost"
+        if cause is not None:
+            record_error(cursor, job.id, "import", cause)
         finished = cursor.execute("""
             UPDATE imports SET state = %s, draft_questions = %s, warnings = %s, error = %s,
                 model = %s, prompt_version = %s, upload_refs = NULL
@@ -209,20 +246,23 @@ def extract_all(storage: Path, import_id: UUID, refs: list[dict]) -> list[dict]:
         if sha256(data).hexdigest() != ref["sha256"]:
             raise ImportProblem("UNREADABLE_FILE", "Временный файл повреждён. Загрузите его заново.",
                                 filename=ref["filename"])
+        warnings = []
         try:
-            pages = read_pages(ref["filename"], data, deadline=deadline)
+            pages = read_pages(ref["filename"], data, deadline=deadline, warnings=warnings)
         except ImportProblem:
             raise
         except Exception as error:
             # Parsers of uploaded files raise many exception types. An escaped one would leave the import
-            # processing and the job would be claimed again until the uploads expire.
+            # processing and the job would be claimed again until the uploads expire. Logs are off on the
+            # server, so the exception type goes to operation_errors.
             logger.warning("Unexpected %s.%s while reading an upload", type(error).__module__, type(error).__name__)
-            raise ImportProblem("UNREADABLE_FILE", "Не удалось прочитать файл.", filename=ref["filename"]) from None
+            raise ImportProblem("UNREADABLE_FILE", "Не удалось прочитать файл.", filename=ref["filename"],
+                                cause=exception_code(error)) from None
         total += sum(len(page["text"]) for page in pages)
         if total > MAX_CHARS:
             raise ImportProblem("TEXT_LIMIT", f"Суммарный объём извлечённого текста превышает {MAX_CHARS} знаков.",
                                 filename=ref["filename"])
-        records.append({**ref, "pages": pages})
+        records.append({**ref, "pages": pages, "warnings": warnings})
     return records
 
 
