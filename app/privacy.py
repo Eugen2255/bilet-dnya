@@ -2,7 +2,7 @@ import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from psycopg import Connection, Cursor
 from psycopg.rows import dict_row
@@ -24,6 +24,10 @@ def lock_digest_ratings(cursor: Cursor, *, shared: bool = False) -> None:
         cursor.execute("SELECT pg_advisory_xact_lock(76152401, 1)")
 
 
+class LedgerMismatch(Exception):
+    """The deletion ledger cannot show that it covers the restored database."""
+
+
 def open_ledger(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=5)
@@ -39,10 +43,47 @@ def open_ledger(path: Path) -> sqlite3.Connection:
                 course_id TEXT PRIMARY KEY, confirmed_at INTEGER NOT NULL DEFAULT (unixepoch())
             )
         """)
+        # A ledger's identity lets a restored dump tell its own ledger from a new, empty one.
+        db.execute("CREATE TABLE IF NOT EXISTS ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execute("INSERT OR IGNORE INTO ledger_meta (key, value) VALUES ('id', ?)", (str(uuid4()),))
+        db.commit()
     except BaseException:
         db.close()
         raise
     return db
+
+
+def ledger_identity(path: Path) -> str:
+    """Read the identity of an existing ledger without creating or changing anything."""
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as ledger:
+        tables = {row[0] for row in ledger.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if not {"deletions", "course_deletions", "ledger_meta"} <= tables:
+            raise LedgerMismatch("The deletion ledger is empty or was never used by the service")
+        row = ledger.execute("SELECT value FROM ledger_meta WHERE key = 'id'").fetchone()
+    if row is None:
+        raise LedgerMismatch("The deletion ledger has no identity")
+    return row[0]
+
+
+def bind_ledger(cursor: Cursor, identity: str) -> None:
+    """Record the ledger in the database, so backups name the ledger that covers them."""
+    cursor.execute("""
+        INSERT INTO privacy_ledger_binding (singleton, ledger_id) VALUES (true, %s)
+        ON CONFLICT (singleton) DO UPDATE SET ledger_id = EXCLUDED.ledger_id, bound_at = now()
+        WHERE privacy_ledger_binding.ledger_id <> EXCLUDED.ledger_id
+    """, (identity,))
+
+
+def check_restored_ledger(cursor: Cursor, identity: str, *, allow_unbound: bool = False) -> None:
+    bound = cursor.execute("SELECT ledger_id FROM privacy_ledger_binding WHERE singleton").fetchone()
+    if bound is None:
+        if not allow_unbound:
+            raise LedgerMismatch("The dump does not name its deletion ledger. A dump made before migration "
+                                 "013 needs --allow-unbound-ledger and the ledger that was in use at the time")
+        return
+    if bound["ledger_id"] != identity:
+        raise LedgerMismatch("The deletion ledger is not the one this dump was made with. "
+                             "Copy the ledger from the original server")
 
 
 def ledger_status(path: Path) -> str:
@@ -146,7 +187,9 @@ def erase_user(cursor: Cursor, user_id: UUID) -> bool:
     return True
 
 
-def reapply_deletions(connection: Connection, path: Path, *, required: bool = False) -> int:
+def reapply_deletions(
+    connection: Connection, path: Path, *, required: bool = False, allow_unbound: bool = False,
+) -> int:
     if not path.is_file():
         if required:
             raise FileNotFoundError("The current deletion ledger is required for restoration")
@@ -155,7 +198,13 @@ def reapply_deletions(connection: Connection, path: Path, *, required: bool = Fa
     from app.imports.service import discard_uploads, storage_path
     from app.operations import delete_courses
 
+    if required:
+        # Check before the first change: an empty or foreign ledger would let deleted data return.
+        identity = ledger_identity(path)
+        with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
+            check_restored_ledger(cursor, identity, allow_unbound=allow_unbound)
     with closing(open_ledger(path)) as ledger:
+        identity = ledger.execute("SELECT value FROM ledger_meta WHERE key = 'id'").fetchone()[0]
         ids = [UUID(row[0]) for row in ledger.execute("SELECT user_id FROM deletions")]
         course_ids = [UUID(row[0]) for row in ledger.execute("SELECT course_id FROM course_deletions")]
     erased = 0
@@ -167,6 +216,7 @@ def reapply_deletions(connection: Connection, path: Path, *, required: bool = Fa
             SELECT id FROM courses WHERE id = ANY (%s) ORDER BY id FOR UPDATE
         """, (course_ids,)).fetchall()]
         imports = delete_courses(cursor, present)
+        bind_ledger(cursor, identity)
     for import_id in imports:
         discard_uploads(storage_path(), import_id)
     return erased + len(present)

@@ -284,11 +284,14 @@ function scheduleForm(course: Course): HTMLElement {
         field("Утренний билет", morning), field("Вечерняя сводка", evening)),
         make("fieldset", "", make("legend", "", "Учебные дни"), make("div", "row", ...picks.map(item => item.label))));
     submit(form, "Сохранить расписание", async () => {
-        await api("/courses/" + course.id, { method: "PATCH", body: {
+        const saved = await api<Course>("/courses/" + course.id, { method: "PATCH", body: {
             examDate: exam.value, timezone: zone.value.trim(), morningAt: morning.value, eveningAt: evening.value,
             weekdays: picks.flatMap((item, index) => item.control.checked ? [index + 1] : []),
         } });
-        await render();
+        // Update in place: a full render would rebuild the rubric editors below and drop unsaved edits.
+        Object.assign(course, saved);
+        const heading = main.querySelector<HTMLElement>(".hero .exam-date");
+        if (heading) heading.textContent = "Экзамен · " + whenDay(saved.examDate);
         notice("Расписание сохранено.");
     });
     const hint = make("p", "warning section-note");
@@ -769,7 +772,7 @@ async function render(): Promise<void> {
         if (version !== renderToken) return;
         outlet.before(make("section", "hero", make("div", "eyebrow", group.title),
             make("div", "row", make("h1", "", course.title), make("span", "pill", labels[course.status])),
-            make("p", "", "Экзамен · " + whenDay(course.examDate))));
+            make("p", "exam-date", "Экзамен · " + whenDay(course.examDate))));
         if (editor) {
             const tabs = make("nav", "tabs");
             tabs.setAttribute("aria-label", "Разделы курса");

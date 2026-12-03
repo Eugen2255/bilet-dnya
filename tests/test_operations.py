@@ -19,8 +19,8 @@ from psycopg.types.json import Jsonb
 
 from app.ai.grading import Grader
 from app.main import app
-from app.operations import metrics, purge_expired, replay_restored
-from app.privacy import ledger_status, open_ledger
+from app.operations import database_url, metrics, purge_expired, replay_restored
+from app.privacy import LedgerMismatch, bind_ledger, ledger_identity, ledger_status, open_ledger
 from app.queue import claim_job, enqueue_delivery
 from app.telegram.jobs import handle_reply_job, handle_update_job
 from app.telegram.study import portion_markup
@@ -76,6 +76,14 @@ class OperationsTests(unittest.TestCase):
         self.db.execute("UPDATE telegram_send_limits SET next_send_at = clock_timestamp() WHERE chat_id = 0")
         self.db.execute("DELETE FROM study_groups WHERE id = %s", (self.group,))
         self.db.execute("DELETE FROM users WHERE telegram_user_id = ANY (%s)", ([ADMIN, *STUDENTS],))
+        self.db.execute("DELETE FROM privacy_ledger_binding")
+
+    def bind_test_ledger(self):
+        # The worker pairs the database with its ledger, so a dump names the ledger that covers it.
+        with closing(open_ledger(self.ledger)):
+            pass
+        with self.db.cursor() as cursor:
+            bind_ledger(cursor, ledger_identity(self.ledger))
 
     def member(self, chat, role="student"):
         self.users[chat] = self.db.execute("""
@@ -144,6 +152,7 @@ class OperationsTests(unittest.TestCase):
                          {"meanScore": 1, "rating": []})
         # Reintroduce the old account as an earlier snapshot would.
         self.db.execute("INSERT INTO users (id, telegram_user_id) VALUES (%s, %s)", (self.users[first], first))
+        self.bind_test_ledger()
         self.assertEqual(replay_restored(self.db, self.ledger), 1)
         self.assertEqual(replay_restored(self.db, self.ledger), 0)
         self.member(first)
@@ -158,8 +167,7 @@ class OperationsTests(unittest.TestCase):
         }
         keys = [f"restored_test:{key}" for key in jobs]
         self.addCleanup(self.db.execute, "DELETE FROM jobs WHERE key = ANY (%s)", (keys,))
-        with closing(open_ledger(self.ledger)):
-            pass
+        self.bind_test_ledger()
         for name, (kind, state) in jobs.items():
             self.db.execute("""
                 INSERT INTO jobs (key, type, state, lease_until, payload)
@@ -220,9 +228,48 @@ class OperationsTests(unittest.TestCase):
         # A backup taken before the deletion brings the course back. Replaying the ledger removes it again.
         self.db.execute("INSERT INTO courses (id, group_id, title) VALUES (%s, %s, 'Тестовый курс удаления')",
                         (selected, self.group))
+        self.bind_test_ledger()
         self.assertEqual(replay_restored(self.db, self.ledger), 1)
         self.assertIsNone(self.db.execute("SELECT id FROM courses WHERE id = %s", (selected,)).fetchone())
         self.assertEqual(replay_restored(self.db, self.ledger), 0)
+
+    def test_restore_refuses_a_ledger_that_does_not_cover_the_dump(self):
+        key = "restored_test:ledger_check"
+        self.addCleanup(self.db.execute, "DELETE FROM jobs WHERE key = %s", (key,))
+        self.db.execute("INSERT INTO jobs (key, type, payload) VALUES (%s, 'deliver_grade', '{}')", (key,))
+        # The worker's maintenance pairs the live database with its ledger.
+        with closing(open_ledger(self.ledger)):
+            pass
+        self.db.execute("DELETE FROM privacy_ledger_binding")
+        maintain(self.db, self.storage)
+        identity = ledger_identity(self.ledger)
+        self.assertEqual(self.db.execute("SELECT ledger_id FROM privacy_ledger_binding").fetchone()["ledger_id"],
+                         identity)
+        # A new server: init-ledger made an empty ledger, or a copy left a zero-length file.
+        fresh = self.ledger.with_name("fresh.sqlite3")
+        with closing(open_ledger(fresh)):
+            pass
+        empty = self.ledger.with_name("empty.sqlite3")
+        empty.write_bytes(b"")
+        for ledger in (fresh, empty):
+            with self.subTest(ledger=ledger.name), self.assertRaises(LedgerMismatch):
+                replay_restored(self.db, ledger)
+        self.assertEqual(empty.read_bytes(), b"")
+        # A dump made before the binding existed needs an explicit choice.
+        self.db.execute("DELETE FROM privacy_ledger_binding")
+        with self.assertRaises(LedgerMismatch):
+            replay_restored(self.db, self.ledger)
+        # Nothing changed before the refusal.
+        self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE key = %s", (key,)).fetchone()["state"],
+                         "queued")
+        self.assertEqual(replay_restored(self.db, self.ledger, allow_unbound_ledger=True), 0)
+        self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE key = %s", (key,)).fetchone()["state"], "done")
+        # The accepted ledger is recorded, so the final run at cutover needs no flag.
+        self.assertEqual(replay_restored(self.db, self.ledger), 0)
+        self.assertEqual(database_url("postgresql://u:p@db:5432/bilet?sslmode=disable", "bilet_restore"),
+                         "postgresql://u:p@db:5432/bilet_restore?sslmode=disable")
+        with self.assertRaises(ValueError):
+            database_url("postgresql://db/bilet", "bilet; DROP")
 
     def test_course_is_kept_when_the_deletion_cannot_be_journaled(self):
         self.member(ADMIN, "organizer")

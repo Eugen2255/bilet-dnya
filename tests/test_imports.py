@@ -1,6 +1,7 @@
 import os
 import shutil
 import struct
+import subprocess
 import time
 import unittest
 from hashlib import sha256
@@ -203,6 +204,21 @@ class ImportFormatTests(unittest.TestCase):
         ocr.assert_not_called()
         self.assertEqual(pages, [{"locator": {"page": 1}, "text": "Page 1"}])
 
+    def test_pdf_caption_survives_ocr_that_finds_no_text(self):
+        photo = Image.new("RGB", (1000, 300), "white")
+        nothing = subprocess.CompletedProcess([], 0, stdout=b" \n\x0c", stderr=b"")
+        with patch("app.imports.documents.subprocess.run", return_value=nothing) as run:
+            pages = self.extract("slides.pdf", pdf_scan_with_footer(photo))
+        run.assert_called_once()
+        self.assertEqual(pages, [{"locator": {"page": 1}, "text": "Page 1"}])
+        # A page without any text still fails, as before.
+        stream = BytesIO()
+        photo.save(stream, "PDF")
+        with patch("app.imports.documents.subprocess.run", return_value=nothing), \
+                self.assertRaises(ImportProblem) as error:
+            self.extract("blank.pdf", stream.getvalue())
+        self.assertEqual((error.exception.code, error.exception.page), ("UNREADABLE_FILE", 1))
+
     def test_pasted_control_characters_are_normalized(self):
         text = clean_pasted_text("Что такое\x0bпервичный ключ?\nРепли\x02кация?\x07")
         self.assertEqual(text, "Что такое\nпервичный ключ?\nРепликация?")
@@ -370,6 +386,12 @@ class ImportFormatTests(unittest.TestCase):
         questions, _, _ = draft_document_questions(self.extract(filename, docx_text(body, numbering=numbers)), filename)
         self.assertEqual([question["text"] for question in questions],
                          ["Первый вопрос? 1) первый пункт 2) второй пункт", "Второй вопрос?"])
+        # A nested Word bullet inside that sublist does not turn the next typed item into a question.
+        body = (paragraph("Первый вопрос?", 0) + paragraph("1) первый пункт") + paragraph("Пояснение", 1)
+                + paragraph("2) второй пункт") + paragraph("Второй вопрос?", 0))
+        questions, _, _ = draft_document_questions(self.extract(filename, docx_text(body, numbering=numbers)), filename)
+        self.assertEqual([question["text"] for question in questions],
+                         ["Первый вопрос? 1) первый пункт • Пояснение 2) второй пункт", "Второй вопрос?"])
 
     def test_first_typed_number_keeps_native_question_boundaries_and_subpoints(self):
         def paragraph(text, level=None):

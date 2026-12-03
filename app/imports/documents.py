@@ -324,8 +324,9 @@ def read_pdf(filename: str, data: bytes, deadline: float) -> list[dict]:
                         scale = min(2.5, math.sqrt(MAX_PIXELS / (width * height)))
                         if max(width, height) * scale > 12_000:
                             scale = 12_000 / max(width, height)
+                        # A caption beside a photo is readable text, so OCR that finds nothing keeps it.
                         with closing(page.render(scale=scale)) as bitmap:
-                            recognized = ocr(bitmap.to_pil(), filename, section, deadline)
+                            recognized = ocr(bitmap.to_pil(), filename, section, deadline, required=not text)
                         if len(recognized) > len(text):
                             text = recognized
                 total += len(text)
@@ -356,7 +357,7 @@ def remaining_time(deadline: float, filename: str, page: int) -> float:
     return left
 
 
-def ocr(image: Image.Image, filename: str, page: int, deadline: float) -> str:
+def ocr(image: Image.Image, filename: str, page: int, deadline: float, *, required: bool = True) -> str:
     buffer = BytesIO()
     image.convert("RGB").save(buffer, "PNG")
     executable = os.getenv("TESSERACT_BIN", "tesseract")
@@ -374,7 +375,7 @@ def ocr(image: Image.Image, filename: str, page: int, deadline: float) -> str:
         raise ImportProblem("OCR_FAILED", "Не удалось запустить распознавание страницы.",
                             filename=filename, page=page) from None
     text = clean_text(process.stdout.decode("utf-8", "replace"))
-    if not text:
+    if not text and required:
         raise ImportProblem("UNREADABLE_FILE", "Текст не распознан. Загрузите чёткую страницу или вставьте текст.",
                             filename=filename, page=page)
     return text

@@ -69,7 +69,6 @@ def draft_document_questions(
             else:
                 skipped_intro = True
             continue
-        typed = None
         is_bullet = position.get("format") == "bullet"
         if parent is None and groups and index in bullet_subpoints:
             groups[-1].append(text)
@@ -83,10 +82,12 @@ def draft_document_questions(
                 and parent_indent is not None and position["indent"] > parent_indent)
         )
         if nested:
+            # A nested Word item does not end a typed 1) 2) sublist of the same question.
             groups[-1].append(f"• {text}")
         else:
             groups.append([text])
             parent = position
+            typed = None
 
     warnings = ["Строки до первого номера пропущены. Сверьте список."] if skipped_intro else []
     return validate_questions(["\n".join(group) for group in groups], filename), warnings, False

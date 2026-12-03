@@ -40,7 +40,14 @@ require_recent_backup
 compose exec -T db sh -ec 'createdb -U "$POSTGRES_USER" --template=template0 -- "$1"' sh "$target"
 compose exec -T db sh -ec 'pg_restore --exit-on-error --single-transaction --no-owner --no-privileges -U "$POSTGRES_USER" -d "$1"' sh "$target" < "$archive"
 compose exec -T db sh -ec 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$1" -f /db/migrate.sql' sh "$target"
-compose run --rm --no-deps -T worker python -m app.operations replay-restored --database-name "$target"
+compose run --rm --no-deps -T worker python -m app.operations replay-restored --database-name "$target" \
+    ${BILET_ALLOW_UNBOUND_LEDGER:+--allow-unbound-ledger}
+# The dump still grants access to members who left their groups after it was made.
+if ! compose run --rm --no-deps -T worker python -m app.telegram.membership --database-name "$target"; then
+    printf '%s\n' "Membership check incomplete. Repeat it before switching:" \
+        "python -m app.telegram.membership --database-name $target" >&2
+    exit 1
+fi
 # The deletion ledger must still cover the archive while reapplying deletions.
 require_recent_backup
 printf '%s\n' "Restored and sanitized: $target"

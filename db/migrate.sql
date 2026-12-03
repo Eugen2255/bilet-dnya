@@ -116,5 +116,12 @@ SELECT NOT EXISTS (
     \ir migrations/012_web_rate_limits.sql
     INSERT INTO schema_migrations (version) VALUES ('012_web_rate_limits');
 \endif
+SELECT NOT EXISTS (
+    SELECT FROM schema_migrations WHERE version = '013_privacy_ledger_binding'
+) AS apply_013_privacy_ledger_binding \gset
+\if :apply_013_privacy_ledger_binding
+    \ir migrations/013_privacy_ledger_binding.sql
+    INSERT INTO schema_migrations (version) VALUES ('013_privacy_ledger_binding');
+\endif
 
 COMMIT;

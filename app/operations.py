@@ -14,7 +14,7 @@ from psycopg import Connection, Cursor
 from psycopg.rows import dict_row
 
 from app.imports.service import discard_uploads, storage_path
-from app.privacy import ledger_path, ledger_status, open_ledger, reapply_deletions, trim_ledger
+from app.privacy import LedgerMismatch, ledger_path, ledger_status, open_ledger, reapply_deletions, trim_ledger
 
 
 def record_error(cursor: Cursor, job_id: UUID, provider: str, code: str) -> None:
@@ -149,8 +149,8 @@ def purge_expired(connection: Connection, storage: Path, *, as_of: datetime | No
     return {"scrubbed_answers": scrubbed, "removed_courses": len(courses)}
 
 
-def replay_restored(connection: Connection, path: Path) -> int:
-    erased = reapply_deletions(connection, path, required=True)
+def replay_restored(connection: Connection, path: Path, *, allow_unbound_ledger: bool = False) -> int:
+    erased = reapply_deletions(connection, path, required=True, allow_unbound=allow_unbound_ledger)
     with connection.transaction(), connection.cursor() as cursor:
         cursor.execute("UPDATE telegram_updates SET payload = NULL, state = 'failed' WHERE payload IS NOT NULL")
         cursor.execute("""
@@ -169,11 +169,22 @@ def replay_restored(connection: Connection, path: Path) -> int:
     return erased
 
 
+def database_url(url: str, name: str) -> str:
+    """Point a connection URL at another database on the same server, such as a restored copy."""
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", name):
+        raise ValueError("Invalid database name")
+    return urlunsplit(urlsplit(url)._replace(path="/" + name))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Bilet administrative operations")
     parser.add_argument("operation", choices=("init-ledger", "replay-restored", "purge", "metrics"))
     parser.add_argument("--database-name", help="Database to sanitize after restoring a backup")
+    parser.add_argument("--allow-unbound-ledger", action="store_true",
+                        help="Accept a dump made before migration 013, which does not name its deletion ledger")
     args = parser.parse_args()
+    if args.allow_unbound_ledger and args.operation != "replay-restored":
+        parser.error("--allow-unbound-ledger requires replay-restored")
     load_dotenv()
     path = ledger_path()
     if args.operation == "init-ledger":
@@ -182,19 +193,24 @@ def main() -> None:
     if not (url := os.getenv("DATABASE_URL")):
         parser.exit(1, "DATABASE_URL is required\n")
     if args.database_name:
-        if args.operation != "replay-restored" or not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", args.database_name):
+        if args.operation != "replay-restored":
             parser.error("--database-name requires replay-restored and a valid database name")
-        parts = urlsplit(url)
-        url = urlunsplit(parts._replace(path="/" + args.database_name))
+        try:
+            url = database_url(url, args.database_name)
+        except ValueError:
+            parser.error("--database-name requires replay-restored and a valid database name")
     try:
         with psycopg.connect(url, autocommit=True, connect_timeout=5, row_factory=dict_row) as db:
             if args.operation == "replay-restored":
-                output = {"reapplied_deletions": replay_restored(db, path)}
+                output = {"reapplied_deletions": replay_restored(
+                    db, path, allow_unbound_ledger=args.allow_unbound_ledger)}
             elif args.operation == "purge":
                 output = purge_expired(db, storage_path())
             else:
                 with db.cursor() as cursor:
                     output = metrics(cursor) | {"privacy_ledger": ledger_status(path)}
+    except LedgerMismatch as error:
+        parser.exit(1, f"Restoration refused: {error}\n")
     except (psycopg.Error, OSError) as error:
         parser.exit(1, f"Operation failed ({type(error).__name__})\n")
     print(json.dumps(output, ensure_ascii=False))

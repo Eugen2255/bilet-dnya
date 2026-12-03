@@ -261,5 +261,8 @@ def set_paused(db: Connection, user_id: UUID, course_id: UUID, pause: bool) -> d
             raise ApiError("STATE_CONFLICT", "Операция недоступна в текущем состоянии курса.", 409)
         if not pause and not open_until_evening(db, course):
             remaining_days(course)
+            # As at activation: the calendar can count a date whose morning and evening fall into a skipped hour.
+            if first_publication(course, datetime.now(timezone.utc)) is None:
+                raise ApiError("INVALID_INPUT", NO_PUBLICATION)
         db.execute("UPDATE courses SET state = %s WHERE id = %s", (state, course_id))
     return {"status": state}

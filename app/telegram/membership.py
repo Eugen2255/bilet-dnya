@@ -1,3 +1,4 @@
+import argparse
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -124,11 +125,22 @@ def reconcile_memberships(connection: Connection, bot: BotAPI) -> dict[str, int]
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Revoke access of members who left their Telegram groups")
+    # A restored dump can still grant access to members who left after it was made.
+    parser.add_argument("--database-name", help="Check a restored database before switching to it")
+    args = parser.parse_args()
     load_dotenv()
     database = os.getenv("DATABASE_URL")
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not database or not token:
         raise SystemExit("Set DATABASE_URL and TELEGRAM_BOT_TOKEN")
+    if args.database_name:
+        # Imported here: the bot imports this module, and the operations module pulls in import parsing.
+        from app.operations import database_url
+        try:
+            database = database_url(database, args.database_name)
+        except ValueError:
+            parser.error("Invalid database name")
     with psycopg.connect(database, autocommit=True, connect_timeout=5) as connection:
         summary = reconcile_memberships(connection, BotAPI(token))
     print(" ".join(f"{key}={value}" for key, value in summary.items()))

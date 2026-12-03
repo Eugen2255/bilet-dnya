@@ -320,6 +320,9 @@ class MiniAppTests(unittest.TestCase):
         self.assertEqual(organizer.post(course_path + "/activate", headers=activation,
                                         json={"acknowledgeLoad": True}).json(), active.json())
         self.assertEqual(organizer.post(course_path + "/pause", headers=write).json()["status"], "paused")
+        # Resuming also needs a morning the scheduler will publish, as activation does.
+        with patch("app.miniapp.courses.first_publication", return_value=None):
+            self.check_error(organizer.post(course_path + "/resume", headers=write), 400, "INVALID_INPUT")
         self.assertEqual(organizer.post(course_path + "/resume", headers=write).json()["status"], "active")
 
         assignment = self.db.execute("""
