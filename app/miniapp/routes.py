@@ -84,6 +84,8 @@ class Rubric(Payload):
 
 class Activate(Payload):
     acknowledgeLoad: StrictBool = False
+    # The shortfall the organizer saw. A schedule change that makes it larger needs a new acknowledgement.
+    acknowledgedMissing: StrictInt | None = Field(default=None, ge=0)
 
 
 class Invite(Payload):
@@ -160,7 +162,7 @@ def remove_course(course_id: UUID, payload: DeleteCourse, db: Database, user: Wr
 
 @router.post("/courses/{course_id}/activate")
 def start_course(course_id: UUID, payload: Activate, db: Database, user: Writer, key: Key = ""):
-    return activate(db, user.user_id, course_id, key, payload.acknowledgeLoad)
+    return activate(db, user.user_id, course_id, key, payload.acknowledgeLoad, payload.acknowledgedMissing)
 
 
 @router.post("/courses/{course_id}/pause")

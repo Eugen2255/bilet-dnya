@@ -232,6 +232,19 @@ def reconsider_personal_repeat(cursor: Cursor, attempt_id: UUID, previous: int, 
         cursor.execute("UPDATE repeats SET state = 'closed' WHERE id = %s", (pending["id"],))
 
 
+def lock_attempt_member(cursor: Cursor, attempt_id: UUID) -> None:
+    """Lock the membership before the attempt it owns.
+
+    Account deletion cascades from the membership to its attempts. Saving a grade locks the attempt and then,
+    for a repeat, the membership. Taking the membership first keeps both in one order and avoids a deadlock.
+    """
+    cursor.execute("""
+        SELECT m.id FROM attempts AS p JOIN assignments AS a ON a.id = p.assignment_id
+        JOIN memberships AS m ON m.id = a.member_id
+        WHERE p.id = %s FOR NO KEY UPDATE OF m
+    """, (attempt_id,))
+
+
 def lock_repeat_context(cursor: Cursor, attempt_id: UUID) -> dict | None:
     return cursor.execute("""
         SELECT c.id, c.group_id, c.weekdays, c.exam_date, a.day, a.ticket_id, a.member_id

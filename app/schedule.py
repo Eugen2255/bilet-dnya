@@ -85,26 +85,44 @@ def schedule_courses(connection: Connection, now: datetime) -> None:
             for offset in range(8):
                 day = today + timedelta(days=offset)
                 window = day_window(course, day, zone)
-                if window is None or course["schedule_from"] > window.morning:
+                if window is None:
                     continue
+                planned = list(zip(SCHEDULE_TYPES, (window.morning, window.evening), strict=True))
+                if course["schedule_from"] > window.morning:
+                    # The course started or resumed after this morning. A day opened before a pause keeps its
+                    # evening snapshot, which a schedule edit can move or bring back.
+                    if not cursor.execute("""
+                        SELECT 1 FROM group_days WHERE course_id = %s AND day = %s AND summary IS NULL
+                    """, (course["id"], day)).fetchone():
+                        continue
+                    planned = planned[1:]
                 payload = Jsonb({"courseId": str(course["id"]), "day": day.isoformat()})
-                for job_type, due in zip(SCHEDULE_TYPES, (window.morning, window.evening), strict=True):
+                for job_type, due in planned:
                     cursor.execute("""
                         INSERT INTO jobs (key, type, payload, run_at) VALUES (%s, %s, %s, %s)
                         ON CONFLICT (key) DO UPDATE SET run_at = EXCLUDED.run_at, state = 'queued',
                             tries = CASE WHEN jobs.state = 'done' THEN 0 ELSE jobs.tries END,
                             result = CASE WHEN jobs.state = 'done' THEN NULL ELSE jobs.result END
                         WHERE (jobs.state = 'queued' AND jobs.run_at <> EXCLUDED.run_at)
-                            OR (%s AND jobs.state = 'done'
-                                -- A pause or a removed weekday skipped the morning. A later window can reopen it.
-                                AND jobs.result IN ('{"skipped": "course_unavailable"}'::jsonb,
-                                                    '{"skipped": "non_study_day"}'::jsonb)
-                                AND jobs.run_at < EXCLUDED.run_at
-                                AND NOT EXISTS (
-                                    SELECT 1 FROM group_days WHERE course_id = %s AND day = %s
-                                ))
-                    """, (f"{job_type}:{course['id']}:{day}", job_type, payload, due,
-                          job_type == "morning" and now < window.evening, course["id"], day))
+                            -- A pause, a removed weekday or a morning moved before the start skipped the job.
+                            -- A later window the same day can reopen it.
+                            OR (%s AND jobs.state = 'done' AND jobs.run_at < EXCLUDED.run_at AND (
+                                (jobs.type = 'morning'
+                                    AND jobs.result IN ('{"skipped": "course_unavailable"}'::jsonb,
+                                                        '{"skipped": "non_study_day"}'::jsonb,
+                                                        '{"skipped": "started_after_morning"}'::jsonb)
+                                    AND NOT EXISTS (SELECT 1 FROM group_days WHERE course_id = %s AND day = %s))
+                                -- The snapshot returns for a day that was opened or whose morning has just
+                                -- returned. A paused course still records it, so it is not skipped as unavailable.
+                                OR (jobs.type = 'digest'
+                                    AND jobs.result IN ('{"skipped": "non_study_day"}'::jsonb,
+                                                        '{"skipped": "started_after_morning"}'::jsonb)
+                                    AND (EXISTS (SELECT 1 FROM group_days
+                                                 WHERE course_id = %s AND day = %s AND summary IS NULL)
+                                        OR EXISTS (SELECT 1 FROM jobs AS morning
+                                                   WHERE morning.key = %s AND morning.state IN ('queued', 'running'))))))
+                    """, (f"{job_type}:{course['id']}:{day}", job_type, payload, due, now < window.evening,
+                          course["id"], day, course["id"], day, f"morning:{course['id']}:{day}"))
                 if offset:
                     break
 

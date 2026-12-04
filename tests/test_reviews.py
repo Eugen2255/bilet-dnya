@@ -1,8 +1,10 @@
 import json
 import os
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from itertools import count
+from time import monotonic, sleep
 from unittest.mock import Mock, patch
 
 import psycopg
@@ -183,6 +185,27 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual(handler(self.db, job.id, job.lease_until, Grader(primary, fallback)), "lease_lost")
                 primary.complete.assert_called_once()
                 fallback.complete.assert_not_called()
+
+    def test_saving_a_weak_result_locks_the_member_before_the_attempt(self):
+        # Account deletion deletes the membership and then cascades to its attempts. A grade or appeal that
+        # locked the attempt first and the membership second, to schedule a repeat, would deadlock with it.
+        for chat, kind, handler in ((STUDENTS[0], "grade", handle_grade_job), (STUDENTS[1], "appeal", handle_appeal_job)):
+            with self.subTest(kind=kind):
+                attempt, job = self.start_model_job(chat, kind)
+                with (ThreadPoolExecutor(max_workers=1) as pool,
+                      psycopg.connect(self.url, autocommit=True) as deletion):
+                    with deletion.transaction():
+                        deletion.execute("SELECT id FROM memberships WHERE id = %s FOR UPDATE", (self.members[chat],))
+                        saved = pool.submit(handler, self.db, job.id, job.lease_until, Grader(FakeModel(WEAK)))
+                        deadline = monotonic() + 5
+                        while not deletion.execute("""
+                            SELECT EXISTS (SELECT FROM pg_locks WHERE pid = %s AND NOT granted)
+                        """, (self.db.info.backend_pid,)).fetchone()[0]:
+                            self.assertLess(monotonic(), deadline, "the result was saved without waiting")
+                            sleep(0.02)
+                        # The waiting transaction has not locked the attempt the deletion reaches next.
+                        deletion.execute("SELECT id FROM attempts WHERE id = %s FOR UPDATE NOWAIT", (attempt,))
+                    self.assertEqual(saved.result(timeout=5), "done")
 
     def test_restored_jobs_store_results_without_automatic_delivery_until_explicit_retry(self):
         chat = STUDENTS[0]

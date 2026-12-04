@@ -28,6 +28,7 @@ class WorkerSettings(Section):
     idle_poll_seconds: PollSeconds
     cleanup_interval_seconds: PositiveInt
     maintenance_interval_seconds: PositiveInt
+    membership_interval_seconds: PositiveInt
     reconnect_interval_seconds: PositiveInt
 
 

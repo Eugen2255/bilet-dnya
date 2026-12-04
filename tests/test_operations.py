@@ -14,12 +14,15 @@ from unittest.mock import patch
 
 import psycopg
 from fastapi.testclient import TestClient
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from app.ai.grading import Grader
 from app.main import app
-from app.operations import database_url, metrics, purge_expired, replay_restored
+from app.operations import (
+    WrongDatabase, confirm_database, database_url, metrics, purge_expired, replay_restored,
+)
 from app.privacy import LedgerMismatch, bind_ledger, ledger_identity, ledger_status, open_ledger
 from app.queue import claim_job, enqueue_delivery
 from app.telegram.jobs import handle_reply_job, handle_update_job
@@ -158,6 +161,48 @@ class OperationsTests(unittest.TestCase):
         self.member(first)
         self.assertEqual(replay_restored(self.db, self.ledger), 0)
 
+    def test_restore_removes_data_that_expired_after_the_dump(self):
+        self.bind_test_ledger()
+        self.member(STUDENTS[0])
+        expired, _, _ = self.course(exam=self.day - timedelta(days=31))
+        finished, ticket, rubric = self.course(exam=self.day - timedelta(days=8))
+        attempt = self.assignment(finished, ticket, rubric, STUDENTS[0], graded=True)
+        # The upload folder is shared with the running service, which may still use the import.
+        upload = self.db.execute("""
+            INSERT INTO imports (course_id, group_id, member_id, idempotency_key, request_hash)
+            VALUES (%s, %s, %s, 'restore-upload', %s) RETURNING id
+        """, (expired, self.group, self.members[STUDENTS[0]], "0" * 64)).fetchone()["id"]
+        folder = self.storage / str(upload)
+        folder.mkdir(parents=True)
+        self.assertEqual(replay_restored(self.db, self.ledger), 0)
+        self.assertIsNone(self.db.execute("SELECT id FROM courses WHERE id = %s", (expired,)).fetchone())
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(self.db.execute("SELECT body, result FROM attempts WHERE id = %s", (attempt,)).fetchone(),
+                         {"body": None, "result": {"score": 1, "errorCount": 1}})
+
+    def test_retention_skips_an_old_grade_job_held_by_a_retry(self):
+        self.member(STUDENTS[0])
+        course, ticket, rubric = self.course(exam=self.day - timedelta(days=8))
+        attempt = self.assignment(course, ticket, rubric, STUDENTS[0], graded=True)
+        self.db.execute("UPDATE attempts SET status = 'failed', result = NULL, graded_at = NULL WHERE id = %s",
+                        (attempt,))
+        finished = self.now - timedelta(days=8)
+        job = self.db.execute("""
+            INSERT INTO jobs (key, type, payload, state, run_at, finished_at)
+            VALUES (%s, 'grade', %s, 'failed', %s, %s) RETURNING id
+        """, (f"grade:{attempt}", Jsonb({"attemptId": str(attempt)}), finished, finished)).fetchone()["id"]
+        with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(self.url, autocommit=True) as retry:
+            with retry.transaction():
+                # A retry locks the grade job and then the attempt, which retention scrubs first.
+                retry.execute("SELECT id FROM jobs WHERE id = %s FOR UPDATE", (job,))
+                summary = pool.submit(purge_expired, self.db, self.storage).result(timeout=5)
+                retry.execute("UPDATE attempts SET status = 'submitted' WHERE id = %s AND body IS NOT NULL", (attempt,))
+        self.assertGreaterEqual(summary["scrubbed_answers"], 1)
+        # The held job waits for the next pass.
+        self.assertIsNotNone(self.db.execute("SELECT id FROM jobs WHERE id = %s", (job,)).fetchone())
+        purge_expired(self.db, self.storage)
+        self.assertIsNone(self.db.execute("SELECT id FROM jobs WHERE id = %s", (job,)).fetchone())
+
     def test_restore_marks_only_pending_grades_and_appeals_for_silent_completion(self):
         jobs = {
             "grade": ("grade", "queued"),
@@ -266,10 +311,23 @@ class OperationsTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE key = %s", (key,)).fetchone()["state"], "done")
         # The accepted ledger is recorded, so the final run at cutover needs no flag.
         self.assertEqual(replay_restored(self.db, self.ledger), 0)
-        self.assertEqual(database_url("postgresql://u:p@db:5432/bilet?sslmode=disable", "bilet_restore"),
-                         "postgresql://u:p@db:5432/bilet_restore?sslmode=disable")
         with self.assertRaises(ValueError):
             database_url("postgresql://db/bilet", "bilet; DROP")
+
+    def test_restore_connects_only_to_the_named_database(self):
+        # A dbname query parameter overrides the URI path, so the name must replace it as a parameter.
+        for url in ("postgresql://u:p@db:5432/bilet?sslmode=disable", "postgresql://u:p@db:5432/bilet?dbname=bilet"):
+            with self.subTest(url=url):
+                restored = conninfo_to_dict(database_url(url, "bilet_restore"))
+                self.assertEqual((restored["dbname"], restored["host"], restored["user"]), ("bilet_restore", "db", "u"))
+        self.assertEqual(conninfo_to_dict(database_url("postgresql://db/bilet?sslmode=disable", "x"))["sslmode"],
+                         "disable")
+        with self.assertRaises(ValueError):
+            database_url("not a connection string", "bilet_restore")
+        current = self.db.execute("SELECT current_database() AS name").fetchone()["name"]
+        confirm_database(self.db, current)
+        with self.assertRaises(WrongDatabase):
+            confirm_database(self.db, current + "_restore")
 
     def test_course_is_kept_when_the_deletion_cannot_be_journaled(self):
         self.member(ADMIN, "organizer")

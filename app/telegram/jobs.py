@@ -9,7 +9,7 @@ from app.privacy import digest_ratings_held, lock_account
 from app.queue import Job
 from app.telegram.api import BotAPI, TelegramError
 from app.telegram.delivery import ready_delivery
-from app.telegram.membership import parse_membership_change, record_membership
+from app.telegram.membership import parse_lost_rights, parse_membership_change, record_membership, warn_lost_rights
 from app.telegram.migration import migrate_chat, parse_chat_migration
 from app.telegram.onboarding import apply_action, parse_command, prepare_action, reply
 from app.telegram.rate_limit import block_chat, pause_sends, reachable_chat, reserve_send, restore_chat
@@ -83,6 +83,8 @@ def handle_update_job(connection: Connection, job: Job, bot: BotAPI) -> str:
     command = parse_command(payload) if update and migration is None else None
     event = study_event(payload) if migration is None and command is None and isinstance(payload, dict) else None
     membership = parse_membership_change(payload) if update and migration is None and command is None and event is None else None
+    lost_rights = (parse_lost_rights(payload) if update and migration is None and command is None and event is None
+                   and membership is None else None)
     action, error = None, None
     try:
         if command is not None:
@@ -129,6 +131,8 @@ def handle_update_job(connection: Connection, job: Job, bot: BotAPI) -> str:
             handle_study_event(cursor, update_id, event, update["received_at"])
         elif membership is not None:
             record_membership(cursor, membership, update_id)
+        elif lost_rights is not None:
+            result = {"organizersWarned": warn_lost_rights(cursor, update_id, lost_rights)}
         if error is not None:
             target = command or event
             reply(cursor, update_id, target.chat_id, "Не удалось обработать запрос. Попробуйте снова позже.")

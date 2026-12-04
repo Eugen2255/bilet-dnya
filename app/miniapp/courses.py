@@ -134,9 +134,10 @@ def validate_schedule(course: dict, *, complete: bool = False) -> ZoneInfo:
     return zone
 
 
-def remaining_days(course: dict) -> int:
+def remaining_days(course: dict, now: datetime | None = None) -> int:
+    """Count study days from the first morning at or after now."""
     zone = validate_schedule(course, complete=True)
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
     first = now.astimezone(zone).date()
     if now > local_time_utc(first, course["morning_at"], zone):
         first += timedelta(days=1)
@@ -178,7 +179,10 @@ def idempotency_key(key: str) -> str:
     return key
 
 
-def activate(db: Connection, user_id: UUID, course_id: UUID, key: str, acknowledge: bool) -> dict:
+def activate(
+    db: Connection, user_id: UUID, course_id: UUID, key: str, acknowledge: bool,
+    acknowledged_missing: int | None = None,
+) -> dict:
     try:
         with db.transaction(), db.cursor() as cursor:
             course = organizer_course(db, user_id, course_id)
@@ -204,7 +208,7 @@ def activate(db: Connection, user_id: UUID, course_id: UUID, key: str, acknowled
                 if today < running["exam_date"]:
                     raise ApiError("STATE_CONFLICT", "Для запуска нужен черновик и свободная группа.", 409)
                 close_expired_course(cursor, running["id"], running["timezone"], today)
-            days = remaining_days(course)
+            remaining_days(course)
             # The calendar can count a date the scheduler skips, such as a DST day whose morning and evening
             # fall into the same skipped hour. Report that before asking to acknowledge the workload.
             if first_publication(course, datetime.now(timezone.utc)) is None:
@@ -215,19 +219,24 @@ def activate(db: Connection, user_id: UUID, course_id: UUID, key: str, acknowled
             """, (course_id,)).fetchone()
             if not counts["tickets"] or counts["tickets"] != counts["approved"]:
                 raise ApiError("STATE_CONFLICT", "Сначала утвердите эталон для каждого билета.", 409)
-            total = 2 * counts["tickets"]
-            target = (total + days - 1) // days
-            capacity = min(DAILY_LIMIT * days, counts["tickets"] * min(2, days))
-            if capacity < total and not acknowledge:
-                raise ApiError("LOAD_ACK_REQUIRED", "До экзамена может не хватить учебных дат.", 409,
-                               dailyTarget=target, projectedMissing=total-capacity)
             start = db.execute("""
                 UPDATE courses SET state = 'active' WHERE id = %s RETURNING schedule_from
             """, (course_id,)).fetchone()["schedule_from"]
+            # The workload and the first publication are counted from the recorded start, as the scheduler does,
+            # so a morning that passes during the request is not counted. An error rolls back the activation.
+            days = remaining_days(course, start)
             publication = first_publication(course, start)
             if publication is None:
-                # Checked again at the recorded activation time. The transaction rolls back the activation.
                 raise ApiError("INVALID_INPUT", NO_PUBLICATION)
+            total = 2 * counts["tickets"]
+            target = (total + days - 1) // days
+            capacity = min(DAILY_LIMIT * days, counts["tickets"] * min(2, days))
+            missing = total - capacity
+            # An acknowledgement covers the shortfall shown to the organizer, not a larger one after a schedule edit.
+            # Clients that do not send the number keep the earlier contract.
+            if missing > 0 and (not acknowledge or (acknowledged_missing is not None and acknowledged_missing < missing)):
+                raise ApiError("LOAD_ACK_REQUIRED", "До экзамена может не хватить учебных дат.", 409,
+                               dailyTarget=target, projectedMissing=missing)
             result = {
                 "status": "active", "dailyTarget": target, "approvedRubrics": counts["approved"],
                 "firstPublicationAt": publication.isoformat(),

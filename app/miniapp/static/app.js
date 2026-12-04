@@ -246,6 +246,13 @@ function scheduleForm(course) {
         return { control, label: make("label", "check", control, name) };
     });
     form.append(make("div", "schedule", field("Дата экзамена", exam), field("Часовой пояс", zone), field("Утренний билет", morning), field("Вечерняя сводка", evening)), make("fieldset", "", make("legend", "", "Учебные дни"), make("div", "row", ...picks.map(item => item.label))));
+    const hint = make("p", "warning section-note");
+    hint.hidden = true;
+    const control = make("div", "row actions");
+    // The shortfall the organizer acknowledges. A schedule edit can change it, so the question is asked again.
+    let shownMissing = 0;
+    // Counts schedule saves. A warning from a request started before the last save is stale.
+    let scheduleVersion = 0;
     submit(form, "Сохранить расписание", async () => {
         const saved = await api("/courses/" + course.id, { method: "PATCH", body: {
                 examDate: exam.value, timezone: zone.value.trim(), morningAt: morning.value, eveningAt: evening.value,
@@ -256,17 +263,18 @@ function scheduleForm(course) {
         const heading = main.querySelector(".hero .exam-date");
         if (heading)
             heading.textContent = "Экзамен · " + whenDay(saved.examDate);
+        scheduleVersion += 1;
+        hint.hidden = true;
+        control.querySelector(".ack")?.remove();
         notice("Расписание сохранено.");
     });
-    const hint = make("p", "warning section-note");
-    hint.hidden = true;
-    const control = make("div", "row actions");
     if (course.status === "draft") {
         const activationKey = crypto.randomUUID();
         const acknowledgedActivationKey = crypto.randomUUID();
         const activate = async (acknowledgeLoad) => {
+            const body = acknowledgeLoad ? { acknowledgeLoad, acknowledgedMissing: shownMissing } : { acknowledgeLoad };
             const result = await api("/courses/" + course.id + "/activate", {
-                method: "POST", body: { acknowledgeLoad }, key: acknowledgeLoad ? acknowledgedActivationKey : activationKey,
+                method: "POST", body, key: acknowledgeLoad ? acknowledgedActivationKey : activationKey,
             });
             await sync();
             const summary = ["Тренировка запущена."];
@@ -284,19 +292,35 @@ function scheduleForm(course) {
             notice(summary.join(" "));
             banner.scrollIntoView({ block: "nearest", behavior: "smooth" });
         };
+        const askToAcknowledge = (error, version) => {
+            if (!(error instanceof RequestError) || error.detail.code !== "LOAD_ACK_REQUIRED")
+                throw error;
+            if (version !== scheduleVersion) {
+                notice("Расписание изменилось. Нажмите «Начать тренировку» ещё раз.");
+                return;
+            }
+            shownMissing = error.detail.projectedMissing ?? 0;
+            hint.textContent = "Дневная цель " + error.detail.dailyTarget + " · может не хватить " + error.detail.projectedMissing + " проходов.";
+            hint.hidden = false;
+            if (!control.querySelector(".ack"))
+                control.append(action("Запустить с этим расписанием", async () => {
+                    // The server asks again with the new numbers if the shortfall has grown since they were shown.
+                    const version = scheduleVersion;
+                    try {
+                        await activate(true);
+                    }
+                    catch (error) {
+                        askToAcknowledge(error, version);
+                    }
+                }, "primary ack"));
+        };
         control.append(action("Начать тренировку", async () => {
+            const version = scheduleVersion;
             try {
                 await activate(false);
             }
             catch (error) {
-                if (!(error instanceof RequestError) || error.detail.code !== "LOAD_ACK_REQUIRED")
-                    throw error;
-                hint.textContent = "Дневная цель " + error.detail.dailyTarget + " · может не хватить " + error.detail.projectedMissing + " проходов.";
-                hint.hidden = false;
-                if (!control.querySelector(".ack"))
-                    control.append(action("Запустить с этим расписанием", async () => {
-                        await activate(true);
-                    }, "primary ack"));
+                askToAcknowledge(error, version);
             }
         }, "primary"));
     }

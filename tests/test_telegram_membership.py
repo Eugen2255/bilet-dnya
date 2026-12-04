@@ -2,6 +2,7 @@ import os
 import unittest
 from datetime import datetime, timedelta, timezone
 from itertools import count
+from threading import Event
 from unittest.mock import patch
 
 import psycopg
@@ -16,7 +17,7 @@ from app.telegram.api import TelegramError
 from app.telegram.delivery import open_assignment, scheduled_message
 from app.telegram.jobs import handle_update_job
 from app.telegram.membership import reconcile_memberships
-from app.telegram.onboarding import issue_start_url
+from app.telegram.onboarding import issue_start_url, token_hash
 from app.telegram.webhook import Update, store_update
 
 
@@ -225,6 +226,82 @@ class TelegramMembershipTests(unittest.TestCase):
         self.verified_join()
         self.assertEqual(self.state(), "removed")
 
+    def role(self):
+        return self.db.execute("SELECT role FROM memberships WHERE id = %s", (self.member,)).fetchone()["role"]
+
+    def test_active_teacher_keeps_the_role_after_opening_the_group_link(self):
+        self.db.execute("UPDATE memberships SET role = 'teacher' WHERE id = %s", (self.member,))
+        self.verified_join()
+        self.assertEqual((self.state(), self.role()), ("active", "teacher"))
+
+    def test_removed_teacher_returns_through_the_group_link_as_a_student(self):
+        self.db.execute("UPDATE memberships SET role = 'teacher' WHERE id = %s", (self.member,))
+        self.membership_event("kicked", at=self.now - timedelta(seconds=3))
+        self.membership_event("member", previous="kicked", at=self.now - timedelta(seconds=2))
+        self.assertEqual(self.state(), "removed")
+        self.verified_join()
+        self.assertEqual((self.state(), self.role()), ("active", "student"))
+        with self.assertRaises(ApiError):
+            require_member(self.db, self.user, self.group, ("organizer", "teacher"))
+
+    def test_link_opened_before_a_queued_leave_and_return_does_not_hide_them(self):
+        self.db.execute("UPDATE memberships SET role = 'teacher' WHERE id = %s", (self.member,))
+        # The teacher left and came back. The link check sees them in the group before the events are handled.
+        self.verified_join()
+        self.membership_event("left", previous="member", at=self.now - timedelta(seconds=3))
+        self.membership_event("member", previous="left", at=self.now - timedelta(seconds=2))
+        self.assertEqual(self.state(), "removed")
+
+    def start(self, token):
+        self.update({"message": {
+            "chat": {"id": STUDENT, "type": "private"}, "from": {"id": STUDENT}, "text": f"/start {token}",
+        }})
+
+    def teacher_invitation(self):
+        with self.db.cursor() as cursor:
+            link = issue_start_url(cursor, self.group, "example_bot", self.now + timedelta(hours=1), "teacher",
+                                   self.member)
+        return link.split("start=", 1)[1]
+
+    def invitation_consumed(self, token):
+        return self.db.execute("SELECT consumed_at IS NOT NULL AS consumed FROM action_tokens WHERE token_hash = %s",
+                               (token_hash(token),)).fetchone()["consumed"]
+
+    def test_accepting_one_teacher_invitation_voids_the_others(self):
+        first, second = self.teacher_invitation(), self.teacher_invitation()
+        self.start(first)
+        self.assertEqual((self.state(), self.role()), ("active", "teacher"))
+        self.assertTrue(self.invitation_consumed(second))
+        self.membership_event("left", previous="member", at=self.now - timedelta(seconds=3))
+        self.membership_event("member", previous="left", at=self.now - timedelta(seconds=2))
+        self.verified_join()
+        self.assertEqual((self.state(), self.role()), ("active", "student"))
+        self.start(second)
+        self.assertEqual(self.role(), "student")
+
+    def test_returning_member_cannot_use_an_invitation_issued_before_the_revocation(self):
+        # Access was revoked before invitations were voided on revocation, and a second link is still open.
+        self.db.execute("UPDATE memberships SET role = 'teacher', state = 'removed' WHERE id = %s", (self.member,))
+        pending = self.teacher_invitation()
+        self.verified_join()
+        self.assertEqual((self.state(), self.role()), ("active", "student"))
+        self.assertTrue(self.invitation_consumed(pending))
+        self.start(pending)
+        self.assertEqual(self.role(), "student")
+
+    def test_leaving_the_group_voids_open_teacher_invitations(self):
+        # The role was granted before invitations were voided on acceptance, and a second link is still open.
+        self.db.execute("UPDATE memberships SET role = 'teacher' WHERE id = %s", (self.member,))
+        pending = self.teacher_invitation()
+        self.membership_event("left", previous="member", at=self.now - timedelta(seconds=3))
+        # The leave itself voids the link, before any return through the group link.
+        self.assertTrue(self.invitation_consumed(pending))
+        self.membership_event("member", previous="left", at=self.now - timedelta(seconds=2))
+        self.verified_join()
+        self.assertEqual((self.state(), self.role()), ("active", "student"))
+        self.start(pending)
+        self.assertEqual(self.role(), "student")
+
     def test_reconciliation_does_not_hide_a_queued_leave_and_rejoin(self):
         self.db.execute("UPDATE memberships SET role = 'organizer' WHERE id = %s", (self.member,))
         queued = []
@@ -256,6 +333,47 @@ class TelegramMembershipTests(unittest.TestCase):
         self.assertCountEqual(handled, queued)
         # A rejoin does not restore the organizer role.
         self.assertEqual(self.state(), "removed")
+
+    def bot_status_event(self, old, new):
+        update_id = next(self.sequence)
+        self.update({"my_chat_member": {
+            "chat": {"type": "supergroup", "id": GROUP}, "from": {"id": OWNER},
+            "date": int(self.now.timestamp()),
+            "old_chat_member": {"status": old, "user": {"id": 1, "is_bot": True}},
+            "new_chat_member": {"status": new, "user": {"id": 1, "is_bot": True}},
+        }}, update_id=update_id)
+        return self.db.execute("""
+            SELECT payload FROM jobs WHERE key LIKE %s ORDER BY key
+        """, (f"telegram_reply:{update_id}:rights-%",)).fetchall()
+
+    def test_lost_administrator_rights_warn_active_organizers(self):
+        warnings = self.bot_status_event("administrator", "member")
+        self.assertEqual([row["payload"]["chat_id"] for row in warnings], [OWNER])
+        self.assertIn("Тестовая группа", warnings[0]["payload"]["text"])
+        self.assertIn("права администратора", warnings[0]["payload"]["text"])
+        self.assertEqual(self.bot_status_event("member", "administrator"), [])
+        self.assertEqual(self.bot_status_event("member", "left"), [])
+
+    def test_reconciliation_stops_when_the_worker_stops(self):
+        stop = Event()
+        calls = []
+
+        def get_member(chat_id, user_id):
+            calls.append(user_id)
+            stop.set()
+            return {"status": "member"}
+
+        self.bot.get_member = get_member
+        # A stop requested before the check starts makes no Telegram request.
+        stop.set()
+        self.assertEqual(reconcile_memberships(self.db, self.bot, stop=stop),
+                         {"checked": 0, "removed": 0, "unverified": 0})
+        self.assertEqual(calls, [])
+        # A stop requested during the check ends it after the current member.
+        stop.clear()
+        self.assertEqual(reconcile_memberships(self.db, self.bot, stop=stop),
+                         {"checked": 1, "removed": 0, "unverified": 0})
+        self.assertEqual(len(calls), 1)
 
     def test_reconciliation_applies_only_confirmed_telegram_status(self):
         self.bot.members[(GROUP, STUDENT)] = {"status": "left"}

@@ -13,6 +13,8 @@ active_poll_seconds = 0.05
 idle_poll_seconds = 0.25
 cleanup_interval_seconds = 60
 maintenance_interval_seconds = 3600
+# Daily check of linked members against Telegram, in case leave events were missed.
+membership_interval_seconds = 86400
 reconnect_interval_seconds = 5
 
 [model]

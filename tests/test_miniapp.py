@@ -309,6 +309,11 @@ class MiniAppTests(unittest.TestCase):
         self.assertEqual(organizer.put(rubric_path, headers=write, json=rubric).json()["status"], "approved")
         self.check_error(organizer.put(rubric_path, headers=write, json=rubric), 409, "STATE_CONFLICT")
         self.check_error(organizer.post(course_path + "/activate", headers=activation, json={}), 409, "LOAD_ACK_REQUIRED")
+        # An acknowledgement of a smaller shortfall, shown before a schedule edit, does not start the course.
+        stale = organizer.post(course_path + "/activate", headers={**write, "Idempotency-Key": "stale-load"},
+                               json={"acknowledgeLoad": True, "acknowledgedMissing": 0})
+        self.check_error(stale, 409, "LOAD_ACK_REQUIRED")
+        self.assertEqual(stale.json()["error"]["projectedMissing"], 1)
         # A course without a publishable teaching date is not activated. The error comes before the workload
         # question, so the organizer is not asked to acknowledge a launch that cannot happen.
         with patch("app.miniapp.courses.first_publication", return_value=None):
@@ -318,7 +323,8 @@ class MiniAppTests(unittest.TestCase):
                                                 json={"acknowledgeLoad": acknowledge}), 400, "INVALID_INPUT")
         self.assertEqual(self.db.execute("SELECT state FROM courses WHERE id = %s", (course["id"],)).fetchone()["state"],
                          "draft")
-        active = organizer.post(course_path + "/activate", headers=activation, json={"acknowledgeLoad": True})
+        active = organizer.post(course_path + "/activate", headers=activation,
+                                json={"acknowledgeLoad": True, "acknowledgedMissing": 1})
         first = datetime.combine(tomorrow, time(9), timezone.utc)
         self.assertEqual(active.json(), {"status": "active", "dailyTarget": 2, "approvedRubrics": 1,
                                          "firstPublicationAt": first.isoformat(), "timezone": "UTC"}, active.text)

@@ -30,6 +30,7 @@ from app.settings import settings
 from app.telegram.api import BotAPI
 from app.telegram.dispatch import INBOUND_TYPES, TELEGRAM_LANES, claim_telegram_job
 from app.telegram.jobs import handle_reply_job, handle_update_job
+from app.telegram.membership import reconcile_memberships
 from app.telegram.rate_limit import GLOBAL_INTERVAL
 
 
@@ -37,6 +38,9 @@ logger = logging.getLogger(__name__)
 RECONNECT_ERRORS = (psycopg.OperationalError, psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn)
 MODEL_CONCURRENCY = settings.worker.model_concurrency
 PREPARATION_TYPES = (IMPORT_JOB_TYPE, INDEX_JOB_TYPE, RUBRIC_JOB_TYPE, REGENERATE_JOB_TYPE)
+# The first membership check waits until queued work after a restart is done.
+MEMBERSHIP_FIRST_CHECK_SECONDS = 300
+MEMBERSHIP_RETRY_SECONDS = 3600
 
 
 def open_connection(database_url: str):
@@ -97,6 +101,15 @@ def process_preparation(database_url: str, job: Job, storage: Path, grader: Grad
             handle_import_job(connection, job, storage, suggest=suggest, model=model)
 
 
+def process_membership_check(database_url: str, bot: BotAPI, stop: Event) -> dict[str, int]:
+    # Without administrator rights the bot gets no chat_member updates, so a member who leaves keeps access.
+    with open_connection(database_url) as connection:
+        summary = reconcile_memberships(connection, bot, stop=stop)
+    logger.info("Membership check checked=%d removed=%d unverified=%d",
+                summary["checked"], summary["removed"], summary["unverified"])
+    return summary
+
+
 def check_task(future: Future, name: str) -> None:
     if error := future.exception():
         logger.error("%s handler failed (%s). Lease will expire.", name, type(error).__name__)
@@ -147,13 +160,16 @@ def run(
     pending = set()
     telegram_pending: dict[tuple[str, ...], Future] = {}
     import_pending = None
+    membership_pending = None
     uploads = storage_path()
     cleanup_at = 0.0
     maintenance_at = 0.0
     schedule_at = 0.0
+    membership_at = monotonic() + MEMBERSHIP_FIRST_CHECK_SECONDS
     slots = BoundedSemaphore(MODEL_CONCURRENCY)
     with (ThreadPoolExecutor(max_workers=MODEL_CONCURRENCY) as pool,
           ThreadPoolExecutor(max_workers=1) as import_pool,
+          ThreadPoolExecutor(max_workers=1) as membership_pool,
           ThreadPoolExecutor(max_workers=len(TELEGRAM_LANES)) as telegram_pool):
         while not stop.is_set():
             try:
@@ -170,6 +186,15 @@ def run(
                         if import_pending is not None and import_pending.done():
                             check_task(import_pending, "Preparation")
                             import_pending = None
+                        if membership_pending is not None and membership_pending.done():
+                            if membership_pending.exception() is not None:
+                                # A database or Telegram outage should not postpone the check for a whole day.
+                                membership_at = min(membership_at, monotonic() + 600)
+                            elif membership_pending.result()["unverified"]:
+                                # Telegram did not confirm some members, for example after a timeout or a 429.
+                                membership_at = min(membership_at, monotonic() + MEMBERSHIP_RETRY_SECONDS)
+                            check_task(membership_pending, "Membership check")
+                            membership_pending = None
 
                         now = monotonic()
                         if now >= schedule_at:
@@ -203,6 +228,9 @@ def run(
                                 import_pending = import_pool.submit(
                                     process_preparation, database_url, job, uploads, grader, slots,
                                 )
+                        if bot is not None and membership_pending is None and monotonic() >= membership_at:
+                            membership_pending = membership_pool.submit(process_membership_check, database_url, bot, stop)
+                            membership_at = monotonic() + settings.worker.membership_interval_seconds
                         if bot is not None:
                             for lane in TELEGRAM_LANES:
                                 if lane in telegram_pending:

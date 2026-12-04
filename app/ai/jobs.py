@@ -12,7 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 from app.ai.client import ModelError
 from app.ai.grading import Grade, Grader, RubricPoint
 from app.operations import record_error
-from app.practice import reconsider_personal_repeat, remember_weak_attempt
+from app.practice import lock_attempt_member, reconsider_personal_repeat, remember_weak_attempt
 from app.queue import enqueue_delivery
 from app.settings import settings
 
@@ -93,6 +93,7 @@ def handle_appeal_job(connection: Connection, job_id: UUID, lease_until: datetim
         if attempt_id is None:
             _update_job(cursor, job_id, "failed", {"error": "INVALID_APPEAL_JOB"})
             return "failed"
+        lock_attempt_member(cursor, attempt_id)
         live = cursor.execute("""
             SELECT p.body, (p.result->>'score')::int AS original_score
             FROM appeals AS appeal JOIN attempts AS p ON p.id = appeal.attempt_id
@@ -182,6 +183,7 @@ def _finish(
             return "lease_lost"
 
         if attempt_id is not None:
+            lock_attempt_member(cursor, attempt_id)
             attempt = cursor.execute("""
                 SELECT body, result FROM attempts WHERE id = %s FOR UPDATE
             """, (attempt_id,)).fetchone()

@@ -5,13 +5,13 @@ import re
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
 import psycopg
 from dotenv import load_dotenv
 from psycopg import Connection, Cursor
-from psycopg.rows import dict_row
+from psycopg.conninfo import make_conninfo
+from psycopg.rows import dict_row, tuple_row
 
 from app.imports.service import discard_uploads, storage_path
 from app.privacy import LedgerMismatch, ledger_path, ledger_status, open_ledger, reapply_deletions, trim_ledger
@@ -86,7 +86,8 @@ def delete_courses(cursor: Cursor, course_ids: list[UUID]) -> list[UUID]:
     return imports
 
 
-def purge_expired(connection: Connection, storage: Path, *, as_of: datetime | None = None) -> dict[str, int]:
+def purge_expired(connection: Connection, storage: Path | None, *, as_of: datetime | None = None) -> dict[str, int]:
+    """Apply retention. Without storage, uploads of removed courses are left to the worker's upload cleanup."""
     with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
         now = as_of or cursor.execute("SELECT statement_timestamp() AS now").fetchone()["now"]
         # Free-form feedback can echo a submitted answer. Keep numeric and rubric-key results.
@@ -133,19 +134,28 @@ def purge_expired(connection: Connection, storage: Path, *, as_of: datetime | No
                     AND NOT EXISTS (SELECT 1 FROM study_groups WHERE telegram_chat_id = limits.chat_id)
                 ))
         """, (now, now))
+        # Old jobs that another transaction holds are left for the next pass. A retry of a failed grade locks its
+        # job and then the attempt this transaction has just scrubbed, so waiting for the job would deadlock.
         cursor.execute("""
-            DELETE FROM jobs WHERE state IN ('done', 'failed', 'delivery_unknown')
-                AND COALESCE(finished_at, run_at) <= %s - interval '7 days' AND type <> 'grade'
+            DELETE FROM jobs WHERE id IN (
+                SELECT id FROM jobs WHERE state IN ('done', 'failed', 'delivery_unknown')
+                    AND COALESCE(finished_at, run_at) <= %s - interval '7 days' AND type <> 'grade'
+                FOR UPDATE SKIP LOCKED
+            )
         """, (now,))
         # Failed grade jobs provide the retry button while the answer is still available.
         cursor.execute("""
-            DELETE FROM jobs AS j WHERE j.type = 'grade' AND j.state IN ('done', 'failed')
-                AND COALESCE(j.finished_at, j.run_at) <= %s - interval '7 days'
-                AND NOT EXISTS (SELECT FROM attempts AS p WHERE p.id::text = j.payload->>'attemptId'
-                    AND p.body IS NOT NULL AND p.status = 'failed')
+            DELETE FROM jobs WHERE id IN (
+                SELECT j.id FROM jobs AS j WHERE j.type = 'grade' AND j.state IN ('done', 'failed')
+                    AND COALESCE(j.finished_at, j.run_at) <= %s - interval '7 days'
+                    AND NOT EXISTS (SELECT FROM attempts AS p WHERE p.id::text = j.payload->>'attemptId'
+                        AND p.body IS NOT NULL AND p.status = 'failed')
+                FOR UPDATE OF j SKIP LOCKED
+            )
         """, (now,))
-    for import_id in imports:
-        discard_uploads(storage, import_id)
+    if storage is not None:
+        for import_id in imports:
+            discard_uploads(storage, import_id)
     return {"scrubbed_answers": scrubbed, "removed_courses": len(courses)}
 
 
@@ -166,14 +176,38 @@ def replay_restored(connection: Connection, path: Path, *, allow_unbound_ledger:
         cursor.execute("DELETE FROM web_sessions")
         cursor.execute("DELETE FROM web_rate_limits")
         cursor.execute("DELETE FROM deletion_requests")
+    # The dump can hold answers and courses that expired after it was made. Remove them before the switch,
+    # so they are not served until the worker's first maintenance pass. The upload folder is shared with the
+    # running service, whose database can still use an import the dump has expired, so files stay. Uploads
+    # are temporary and the worker removes leftovers after 24 hours.
+    purge_expired(connection, None)
     return erased
 
 
+class WrongDatabase(Exception):
+    """The connection reached a database other than the one named for the operation."""
+
+
 def database_url(url: str, name: str) -> str:
-    """Point a connection URL at another database on the same server, such as a restored copy."""
+    """Point a connection string at another database on the same server, such as a restored copy.
+
+    The name is set as a connection parameter: a dbname in the URI query would otherwise override the path
+    and leave the connection on the service database.
+    """
     if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", name):
         raise ValueError("Invalid database name")
-    return urlunsplit(urlsplit(url)._replace(path="/" + name))
+    try:
+        return make_conninfo(url, dbname=name)
+    except psycopg.ProgrammingError:
+        raise ValueError("Invalid connection string") from None
+
+
+def confirm_database(connection: Connection, name: str) -> None:
+    """Refuse to continue unless the connection is to the named database."""
+    with connection.cursor(row_factory=tuple_row) as cursor:
+        actual = cursor.execute("SELECT current_database()").fetchone()[0]
+    if actual != name:
+        raise WrongDatabase(f"Connected to database {actual!r} instead of {name!r}")
 
 
 def main() -> None:
@@ -201,6 +235,8 @@ def main() -> None:
             parser.error("--database-name requires replay-restored and a valid database name")
     try:
         with psycopg.connect(url, autocommit=True, connect_timeout=5, row_factory=dict_row) as db:
+            if args.database_name:
+                confirm_database(db, args.database_name)
             if args.operation == "replay-restored":
                 output = {"reapplied_deletions": replay_restored(
                     db, path, allow_unbound_ledger=args.allow_unbound_ledger)}
@@ -209,7 +245,7 @@ def main() -> None:
             else:
                 with db.cursor() as cursor:
                     output = metrics(cursor) | {"privacy_ledger": ledger_status(path)}
-    except LedgerMismatch as error:
+    except (LedgerMismatch, WrongDatabase) as error:
         parser.exit(1, f"Restoration refused: {error}\n")
     except (psycopg.Error, OSError) as error:
         parser.exit(1, f"Operation failed ({type(error).__name__})\n")

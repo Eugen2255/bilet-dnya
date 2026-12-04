@@ -12,7 +12,7 @@ from psycopg.rows import dict_row
 
 from app.queue import enqueue_delivery
 from app.telegram.api import BotAPI
-from app.telegram.membership import ADMINS, membership_status
+from app.telegram.membership import ADMINS, membership_status, void_teacher_invitations
 
 
 INVALID_LINK = "Ссылка недействительна. Откройте свежую ссылку из чата группы."
@@ -231,10 +231,13 @@ def apply_action(cursor: Cursor, update_id: int, command: Command, action: Actio
     user = store_user(cursor, command.user_id, command.chat_id)
     if action.kind in {"bind", "teacher"}:
         is_binding = action.kind == "bind"
+        # The check of an already active member does not advance the event watermark: a leave and return still
+        # waiting in the queue must revoke access when it is processed.
         updated = cursor.execute("""
             UPDATE memberships
             SET role = %s, state = 'active',
-                telegram_member_at = %s, telegram_member_update_id = %s
+                telegram_member_at = CASE WHEN state = 'active' THEN telegram_member_at ELSE %s END,
+                telegram_member_update_id = CASE WHEN state = 'active' THEN telegram_member_update_id ELSE %s END
             WHERE id = %s AND (%s OR (state = 'active' AND role = 'student'))
                 AND (telegram_member_at IS NULL OR
                     (telegram_member_at, telegram_member_update_id) < (%s, %s))
@@ -247,6 +250,9 @@ def apply_action(cursor: Cursor, update_id: int, command: Command, action: Actio
         cursor.execute("""
             UPDATE action_tokens SET consumed_at = clock_timestamp() WHERE token_hash = %s
         """, (action.token_hash,))
+        # Accepting one invitation voids the member's other open invitations, so a teacher who later loses the
+        # role cannot restore it with a second link.
+        void_teacher_invitations(cursor, link["member_id"])
     if action.kind == "teacher":
         reply(cursor, update_id, command.chat_id, "Приглашение принято. Вы преподаватель группы.", mini_app_button())
         return None
@@ -257,13 +263,24 @@ def apply_action(cursor: Cursor, update_id: int, command: Command, action: Actio
               button, slot="group")
         reply(cursor, update_id, command.chat_id, "Привязка завершена. Вы организатор группы.", mini_app_button())
     else:
+        # The group link admits students. A teacher whose access was revoked, for example after leaving the
+        # group, returns as a student and needs a new invitation from the organizer to edit the course again.
+        # An already active member keeps the event watermark, so a queued leave and return still revokes access.
+        previous = cursor.execute("""
+            SELECT id, state FROM memberships WHERE group_id = %s AND user_id = %s
+        """, (link["group_id"], user)).fetchone()
         joined = cursor.execute("""
             INSERT INTO memberships (group_id, user_id, role, state, alias,
                                      telegram_member_at, telegram_member_update_id)
             VALUES (%s, %s, 'student', 'active', %s, %s, %s)
             ON CONFLICT (group_id, user_id) DO UPDATE
-            SET state = 'active', telegram_member_at = EXCLUDED.telegram_member_at,
-                telegram_member_update_id = EXCLUDED.telegram_member_update_id
+            SET state = 'active',
+                telegram_member_at = CASE WHEN memberships.state = 'active'
+                    THEN memberships.telegram_member_at ELSE EXCLUDED.telegram_member_at END,
+                telegram_member_update_id = CASE WHEN memberships.state = 'active'
+                    THEN memberships.telegram_member_update_id ELSE EXCLUDED.telegram_member_update_id END,
+                role = CASE WHEN memberships.role = 'teacher' AND memberships.state <> 'active'
+                    THEN 'student' ELSE memberships.role END
             WHERE (memberships.role <> 'organizer' OR memberships.state = 'active' OR %s)
                 AND (memberships.telegram_member_at IS NULL OR
                     (memberships.telegram_member_at, memberships.telegram_member_update_id)
@@ -275,6 +292,9 @@ def apply_action(cursor: Cursor, update_id: int, command: Command, action: Actio
             reply(cursor, update_id, command.chat_id,
                   "Не удалось подтвердить участие. Откройте свежую ссылку из чата группы.")
             return
+        if previous is not None and previous["state"] != "active":
+            # Invitations issued before the access was revoked must not restore a role after the return.
+            void_teacher_invitations(cursor, previous["id"])
         reply(cursor, update_id, command.chat_id, "Вы подключились к группе.", mini_app_button())
         return link["group_id"]
     return None

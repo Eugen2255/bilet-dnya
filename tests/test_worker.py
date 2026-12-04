@@ -7,8 +7,9 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
-from app.miniapp.courses import save_schedule, set_paused
+from app.miniapp.courses import activate, save_schedule, set_paused
 from app.miniapp.errors import ApiError
 from app.privacy import erase_user
 from app.progress import snapshot
@@ -153,6 +154,148 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(handle_schedule_job(self.db, job, moved), "done")
             opened = self.db.execute("SELECT result FROM jobs WHERE id = %s", (morning_id,)).fetchone()["result"]
             self.assertIn("groupDayId", opened)
+
+    def test_morning_moved_before_the_start_reopens_when_moved_back_after_it(self):
+        with self.db.transaction(force_rollback=True):
+            schedule_courses(self.db, MORNING - timedelta(hours=1))
+            # The course started at 08:30 local time, before the 09:00 publication.
+            self.db.execute("UPDATE courses SET schedule_from = %s WHERE id = %s",
+                            (MORNING - timedelta(minutes=30), COURSE))
+            save_schedule(self.db, ORGANIZER, COURSE, {"morningAt": "08:00"})
+            morning_id = self.make_due("morning")
+            job = claim_job(self.db, ("morning",), 30)
+            self.assertEqual(job.id, morning_id)
+            # The job keeps the 09:00 time it was queued for.
+            self.db.execute("UPDATE jobs SET run_at = %s WHERE id = %s", (MORNING, morning_id))
+            self.assertEqual(handle_schedule_job(self.db, job, MORNING), "done")
+            skipped = self.db.execute("SELECT result FROM jobs WHERE id = %s", (morning_id,)).fetchone()
+            self.assertEqual(skipped["result"], {"skipped": "started_after_morning"})
+
+            save_schedule(self.db, ORGANIZER, COURSE, {"morningAt": "11:00"})
+            schedule_courses(self.db, MORNING + timedelta(minutes=10))
+            moved = MORNING + timedelta(hours=2)
+            current = self.db.execute("SELECT state, run_at, tries FROM jobs WHERE id = %s", (morning_id,)).fetchone()
+            self.assertEqual(current, {"state": "queued", "run_at": moved, "tries": 0})
+
+            self.make_due("morning")
+            job = claim_job(self.db, ("morning",), 30)
+            self.assertEqual(handle_schedule_job(self.db, job, moved), "done")
+            opened = self.db.execute("SELECT result FROM jobs WHERE id = %s", (morning_id,)).fetchone()["result"]
+            self.assertIn("groupDayId", opened)
+
+    def test_day_restored_after_its_evening_reopens_the_skipped_snapshot(self):
+        with self.db.transaction(force_rollback=True):
+            schedule_courses(self.db, MORNING - timedelta(hours=1))
+            self.db.execute("UPDATE courses SET schedule_from = %s WHERE id = %s",
+                            (MORNING - timedelta(minutes=30), COURSE))
+            save_schedule(self.db, ORGANIZER, COURSE, {"morningAt": "08:00"})
+            for kind, at in (("morning", MORNING), ("digest", EVENING)):
+                job_id = self.make_due(kind)
+                job = claim_job(self.db, (kind,), 30)
+                self.assertEqual(job.id, job_id)
+                self.db.execute("UPDATE jobs SET run_at = %s WHERE id = %s", (at, job_id))
+                self.assertEqual(handle_schedule_job(self.db, job, at), "done")
+                skipped = self.db.execute("SELECT result FROM jobs WHERE id = %s", (job_id,)).fetchone()
+                self.assertEqual(skipped["result"], {"skipped": "started_after_morning"})
+
+            # After the 20:00 snapshot was skipped, the organizer moves the day to 20:30-21:30.
+            save_schedule(self.db, ORGANIZER, COURSE, {"morningAt": "20:30", "eveningAt": "21:30"})
+            schedule_courses(self.db, EVENING + timedelta(minutes=10))
+            jobs = {row["type"]: (row["state"], row["run_at"]) for row in self.db.execute("""
+                SELECT type, state, run_at FROM jobs WHERE key IN (%s, %s)
+            """, (f"morning:{COURSE}:{DAY}", f"digest:{COURSE}:{DAY}")).fetchall()}
+            self.assertEqual(jobs, {"morning": ("queued", EVENING + timedelta(minutes=30)),
+                                    "digest": ("queued", EVENING + timedelta(minutes=90))})
+
+    def run_scheduled(self, kind, at):
+        job_id = self.make_due(kind)
+        job = claim_job(self.db, (kind,), 30)
+        self.assertEqual(job.id, job_id)
+        self.db.execute("UPDATE jobs SET run_at = %s WHERE id = %s", (at, job_id))
+        self.assertEqual(handle_schedule_job(self.db, job, at), "done")
+        return self.db.execute("SELECT result FROM jobs WHERE id = %s", (job_id,)).fetchone()["result"]
+
+    def digest_job(self):
+        return self.db.execute("SELECT state, run_at FROM jobs WHERE key = %s",
+                               (f"digest:{COURSE}:{DAY}",)).fetchone()
+
+    def test_restored_weekday_reopens_the_snapshot_only_with_its_day(self):
+        other_days = [day for day in range(1, 8) if day != DAY.isoweekday()]
+        with self.db.transaction(force_rollback=True):
+            schedule_courses(self.db, MORNING - timedelta(hours=1))
+            save_schedule(self.db, ORGANIZER, COURSE, {"weekdays": other_days})
+            for kind, at in (("morning", MORNING), ("digest", EVENING)):
+                self.assertEqual(self.run_scheduled(kind, at), {"skipped": "non_study_day"})
+            # The day returns with its past morning: no post goes out, so no snapshot is published for it.
+            save_schedule(self.db, ORGANIZER, COURSE, {"weekdays": list(range(1, 8)), "eveningAt": "21:00"})
+            schedule_courses(self.db, EVENING + timedelta(minutes=10))
+            self.assertEqual(self.digest_job()["state"], "done")
+
+        with self.db.transaction(force_rollback=True):
+            schedule_courses(self.db, MORNING - timedelta(hours=1))
+            self.assertIn("groupDayId", self.run_scheduled("morning", MORNING))
+            save_schedule(self.db, ORGANIZER, COURSE, {"weekdays": other_days})
+            self.assertEqual(self.run_scheduled("digest", EVENING), {"skipped": "non_study_day"})
+            # The day was opened, so its snapshot returns with the day.
+            save_schedule(self.db, ORGANIZER, COURSE, {"weekdays": list(range(1, 8)), "eveningAt": "21:00"})
+            schedule_courses(self.db, EVENING + timedelta(minutes=10))
+            self.assertEqual(self.digest_job(), {"state": "queued", "run_at": EVENING + timedelta(hours=1)})
+
+    def test_snapshot_of_a_day_opened_before_a_pause_returns_after_the_resume(self):
+        other_days = [day for day in range(1, 8) if day != DAY.isoweekday()]
+        with self.db.transaction(force_rollback=True):
+            schedule_courses(self.db, MORNING - timedelta(hours=1))
+            self.assertIn("groupDayId", self.run_scheduled("morning", MORNING))
+            # The course was paused after the morning and resumed at noon, then the day was removed.
+            self.db.execute("UPDATE courses SET schedule_from = %s WHERE id = %s", (MORNING + timedelta(hours=3), COURSE))
+            save_schedule(self.db, ORGANIZER, COURSE, {"weekdays": other_days})
+            self.assertEqual(self.run_scheduled("digest", EVENING), {"skipped": "non_study_day"})
+            save_schedule(self.db, ORGANIZER, COURSE, {"weekdays": list(range(1, 8)), "eveningAt": "21:00"})
+            schedule_courses(self.db, EVENING + timedelta(minutes=10))
+            self.assertEqual(self.digest_job(), {"state": "queued", "run_at": EVENING + timedelta(hours=1)})
+
+    def test_activation_counts_the_workload_from_the_recorded_start(self):
+        # A fixed-offset zone puts the current local time near noon, far from a date change during the test.
+        hour = self.db.execute("SELECT extract(hour FROM now() AT TIME ZONE 'UTC')::int AS hour").fetchone()["hour"]
+        zone = f"Etc/GMT{hour - 12:+d}"
+        today = self.db.execute("SELECT (now() AT TIME ZONE %s)::date AS day", (zone,)).fetchone()["day"]
+        midnight = datetime.combine(today, time.min, ZoneInfo(zone))
+
+        class BeforeMidnight(datetime):
+            # The request reads the calendar just before today's 00:00 morning. The course starts after it.
+            @classmethod
+            def now(cls, tz=None):
+                at = midnight - timedelta(minutes=1)
+                return at if tz is None else at.astimezone(tz)
+
+        with self.db.transaction(force_rollback=True):
+            self.db.execute("UPDATE courses SET state = 'closed' WHERE id = %s", (COURSE,))
+            course = self.db.execute("""
+                INSERT INTO courses (group_id, title, exam_date, timezone, morning_at, evening_at, weekdays)
+                VALUES (%s, 'Курс на два дня', %s, %s, '00:00', '23:00', ARRAY[1,2,3,4,5,6,7]::smallint[])
+                RETURNING id
+            """, (GROUP, today + timedelta(days=2), zone)).fetchone()["id"]
+            ticket = self.db.execute("""
+                INSERT INTO tickets (course_id, ordinal, question) VALUES (%s, 1, 'Вопрос?') RETURNING id
+            """, (course,)).fetchone()["id"]
+            rubric = self.db.execute("""
+                INSERT INTO rubrics (ticket_id, version, state, answer, source_status, points)
+                VALUES (%s, 1, 'approved', 'Ответ', 'unsourced', %s) RETURNING id
+            """, (ticket, Jsonb([{"id": f"p{i}", "text": f"Пункт {i}", "citation": None} for i in range(1, 4)]))
+            ).fetchone()["id"]
+            self.db.execute("UPDATE tickets SET approved_rubric_id = %s, state = 'approved' WHERE id = %s",
+                            (rubric, ticket))
+            with patch("app.miniapp.courses.datetime", BeforeMidnight):
+                # Counted from the request time, today and tomorrow give both passes. Only tomorrow is left.
+                with self.assertRaises(ApiError) as caught:
+                    activate(self.db, ORGANIZER, course, "late-start", False)
+                self.assertEqual((caught.exception.code, caught.exception.details["projectedMissing"]),
+                                 ("LOAD_ACK_REQUIRED", 1))
+                state = self.db.execute("SELECT state FROM courses WHERE id = %s", (course,)).fetchone()["state"]
+                self.assertEqual(state, "draft")
+                result = activate(self.db, ORGANIZER, course, "late-start-ack", True, 1)
+            self.assertEqual((result["dailyTarget"], result["firstPublicationAt"]),
+                             (2, (midnight + timedelta(days=1)).astimezone(timezone.utc).isoformat()))
 
     def test_resume_on_the_last_teaching_day_after_the_morning_post(self):
         def frozen(at):
