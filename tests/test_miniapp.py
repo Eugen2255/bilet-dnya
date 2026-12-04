@@ -442,6 +442,23 @@ class MiniAppTests(unittest.TestCase):
         """, (self.group,)).fetchone()["count"], 1)
 
 
+    def test_teacher_invite_rechecks_an_organizer_revoked_during_the_bot_name_lookup(self):
+        organizer, write = self.login(ADMIN)
+
+        def revoke_during_lookup():
+            # getMe can take seconds, and a leave event can revoke the organizer meanwhile.
+            self.db.execute("UPDATE memberships SET state = 'removed' WHERE id = %s", (self.people[ADMIN],))
+            return "bilet_test_bot"
+
+        with patch("app.miniapp.routes.get_bot_name", side_effect=revoke_during_lookup):
+            response = organizer.post(f"/v1/groups/{self.group}/teacher-invites",
+                                      headers=write, json={"memberId": str(self.people[STUDENT])})
+        self.check_error(response, 403, "FORBIDDEN")
+        self.assertEqual(self.db.execute("""
+            SELECT count(*) AS count FROM action_tokens WHERE group_id = %s AND kind = 'teacher'
+        """, (self.group,)).fetchone()["count"], 0)
+
+
 class OriginTests(unittest.TestCase):
     def test_configured_address_is_compared_as_a_browser_origin(self):
         self.assertEqual(web_origin("https://Example.org:443/app/"), "https://example.org")

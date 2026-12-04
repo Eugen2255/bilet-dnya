@@ -23,6 +23,7 @@ from app.main import app
 from app.operations import (
     WrongDatabase, confirm_database, database_url, metrics, purge_expired, replay_restored,
 )
+from app.operations import main as run_operation
 from app.privacy import LedgerMismatch, bind_ledger, ledger_identity, ledger_status, open_ledger
 from app.queue import claim_job, enqueue_delivery
 from app.telegram.jobs import handle_reply_job, handle_update_job
@@ -179,6 +180,23 @@ class OperationsTests(unittest.TestCase):
         self.assertTrue(folder.is_dir())
         self.assertEqual(self.db.execute("SELECT body, result FROM attempts WHERE id = %s", (attempt,)).fetchone(),
                          {"body": None, "result": {"score": 1, "errorCount": 1}})
+
+    def test_restore_withdraws_rating_consent_and_needs_the_copy_name(self):
+        self.bind_test_ledger()
+        self.member(STUDENTS[0])
+        member = self.members[STUDENTS[0]]
+        self.db.execute("UPDATE memberships SET rank_opt_in = true WHERE id = %s", (member,))
+        # Without the restored copy's name the replay would run on the live database.
+        with patch("sys.argv", ["operations", "replay-restored"]), patch("sys.stderr"), \
+                self.assertRaises(SystemExit) as refused:
+            run_operation()
+        self.assertEqual(refused.exception.code, 2)
+        self.assertTrue(self.db.execute("SELECT rank_opt_in FROM memberships WHERE id = %s",
+                                        (member,)).fetchone()["rank_opt_in"])
+        # A /rating off sent after the dump is not in the ledger, so the copy asks for consent again.
+        self.assertEqual(replay_restored(self.db, self.ledger), 0)
+        self.assertFalse(self.db.execute("SELECT rank_opt_in FROM memberships WHERE id = %s",
+                                         (member,)).fetchone()["rank_opt_in"])
 
     def test_retention_skips_an_old_grade_job_held_by_a_retry(self):
         self.member(STUDENTS[0])

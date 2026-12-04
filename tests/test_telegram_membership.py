@@ -16,7 +16,7 @@ from app.telegram.__main__ import main as register_webhook
 from app.telegram.api import TelegramError
 from app.telegram.delivery import open_assignment, scheduled_message
 from app.telegram.jobs import handle_update_job
-from app.telegram.membership import reconcile_memberships
+from app.telegram.membership import main as check_memberships, reconcile_memberships
 from app.telegram.onboarding import issue_start_url, token_hash
 from app.telegram.webhook import Update, store_update
 
@@ -367,12 +367,12 @@ class TelegramMembershipTests(unittest.TestCase):
         # A stop requested before the check starts makes no Telegram request.
         stop.set()
         self.assertEqual(reconcile_memberships(self.db, self.bot, stop=stop),
-                         {"checked": 0, "removed": 0, "unverified": 0})
+                         {"checked": 0, "removed": 0, "unverified": 0, "unreachable": 0})
         self.assertEqual(calls, [])
         # A stop requested during the check ends it after the current member.
         stop.clear()
         self.assertEqual(reconcile_memberships(self.db, self.bot, stop=stop),
-                         {"checked": 1, "removed": 0, "unverified": 0})
+                         {"checked": 1, "removed": 0, "unverified": 0, "unreachable": 0})
         self.assertEqual(len(calls), 1)
 
     def test_reconciliation_applies_only_confirmed_telegram_status(self):
@@ -381,10 +381,49 @@ class TelegramMembershipTests(unittest.TestCase):
         with patch("app.telegram.membership.sleep"):
             summary = reconcile_memberships(self.db, self.bot)
         self.assertEqual(summary["removed"], 1)
-        self.assertGreaterEqual(summary["unverified"], 1)
+        self.assertGreaterEqual(summary["unreachable"], 1)
         self.assertEqual(self.state(), "removed")
         owner = self.db.execute("""
             SELECT m.state FROM memberships AS m JOIN users AS u ON u.id = m.user_id
             WHERE m.group_id = %s AND u.telegram_user_id = %s
         """, (self.group, OWNER)).fetchone()
         self.assertEqual(owner["state"], "active")
+
+    def test_reconciliation_reports_groups_the_bot_cannot_reach_apart(self):
+        # The bot was removed from the group. Telegram refuses the check, and repeating it would not help.
+        self.bot.members.clear()
+        with patch("app.telegram.membership.sleep"):
+            summary = reconcile_memberships(self.db, self.bot)
+        self.assertGreaterEqual(summary["unreachable"], 2)
+        self.assertEqual((summary["unverified"], summary["removed"]), (0, 0))
+        self.assertEqual(self.state(), "active")
+
+        # A server error, or a 400 such as the one after the group became a supergroup, does not show that the
+        # bot lost the group. Such members stay unverified and the worker repeats the check.
+        for error in (TelegramError(502), TelegramError(400, migrate_to=-1009000012099), TelegramError(400)):
+            def unavailable(chat_id, user_id, error=error):
+                raise error
+
+            self.bot.get_member = unavailable
+            with self.subTest(code=error.code, migrate_to=error.migrate_to), patch("app.telegram.membership.sleep"):
+                summary = reconcile_memberships(self.db, self.bot)
+                self.assertGreaterEqual(summary["unverified"], 2)
+                self.assertEqual(summary["unreachable"], 0)
+
+    def test_restore_check_fails_only_for_members_that_can_be_checked_again(self):
+        env = {"DATABASE_URL": os.environ["BILET_TEST_DATABASE_URL"], "TELEGRAM_BOT_TOKEN": "test"}
+        for error, failed in ((TelegramError(403), False), (TelegramError(), True), (TelegramError(400), True)):
+            with self.subTest(code=error.code), patch.dict(os.environ, env), patch("sys.argv", ["membership"]), \
+                    patch("app.telegram.membership.load_dotenv"), patch("app.telegram.membership.sleep"), \
+                    patch("app.telegram.membership.BotAPI") as bot, patch("sys.stdout"), \
+                    patch("sys.stderr") as stderr:
+                bot.return_value.get_member.side_effect = error
+                if failed:
+                    with self.assertRaises(SystemExit) as stopped:
+                        check_memberships()
+                    self.assertEqual(stopped.exception.code, 1)
+                else:
+                    # A group without the bot does not block the restoration, but the operator is told about it.
+                    check_memberships()
+                    warning = "".join(call.args[0] for call in stderr.write.call_args_list)
+                    self.assertIn("the bot has no access to their groups", warning)

@@ -25,7 +25,6 @@ class StudyEvent:
     text: str = ""
     message_id: int | None = None
     callback_id: str = ""
-    addressed_to: str = ""
     # Text and Unix time of the bot message the answer replies to. Telegram fills both, and only the bot
     # and the student write in a private chat.
     prompt_text: str = ""
@@ -54,15 +53,16 @@ def study_event(update: dict) -> StudyEvent | None:
     if isinstance(text, str):
         command = text.strip()
         first, _, argument = command.partition(" ")
-        name, _, addressed_to = first.partition("@")
+        # Only this bot and the student write in a private chat, so a command is ours whatever @name follows it.
+        name = first.partition("@")[0]
         if name == "/today":
-            return StudyEvent("today", user_id, chat_id, addressed_to=addressed_to)
+            return StudyEvent("today", user_id, chat_id)
         if name == "/app":
-            return StudyEvent("app", user_id, chat_id, addressed_to=addressed_to)
+            return StudyEvent("app", user_id, chat_id)
         if name == "/delete_me":
-            return StudyEvent("delete_me", user_id, chat_id, addressed_to=addressed_to)
+            return StudyEvent("delete_me", user_id, chat_id)
         if name == "/rating":
-            return StudyEvent("rating", user_id, chat_id, text=argument.strip().lower(), addressed_to=addressed_to)
+            return StudyEvent("rating", user_id, chat_id, text=argument.strip().lower())
         if command.startswith("/") and target_id is None:
             return None
     author = target.get("from") if isinstance(target, dict) else None
@@ -322,7 +322,7 @@ def handle_study_event(cursor: Cursor, update_id: int, event: StudyEvent, receiv
     elif event.kind == "answer":
         accept_answer(cursor, update_id, event, received_at)
     elif event.kind == "rating":
-        set_rating(cursor, update_id, event)
+        set_rating(cursor, update_id, event, received_at)
     elif event.kind == "app":
         button = mini_app_button()
         reply(cursor, update_id, event.chat_id, "Откройте Билет дня." if button else "Mini App пока недоступна.", button)
@@ -363,19 +363,38 @@ def handle_study_event(cursor: Cursor, update_id: int, event: StudyEvent, receiv
         })
 
 
-def set_rating(cursor: Cursor, update_id: int, event: StudyEvent) -> None:
+def set_rating(cursor: Cursor, update_id: int, event: StudyEvent, received_at: datetime) -> None:
     if event.text not in {"on", "off"}:
         text = "Включить рейтинг — /rating on. Скрыть себя из будущих публикаций — /rating off."
     else:
         consent = event.text == "on"
         # Wait for a digest being sent: from this reply on, publications follow the new choice.
         lock_digest_ratings(cursor)
-        result = cursor.execute("""
-            UPDATE memberships AS m SET rank_opt_in = %s FROM users AS u
-            WHERE m.user_id = u.id AND u.telegram_user_id = %s AND u.dm_chat_id = %s
-                AND m.state = 'active' AND m.role = 'student'
-        """, (consent, event.user_id, event.chat_id))
-        if not result.rowcount:
+        # A command can run again after a later one, for example when the worker stopped while handling it.
+        # The order in which the commands arrived decides, as for membership events.
+        user = cursor.execute("""
+            SELECT id, (rating_choice_at, rating_choice_update_id) >= (%s, %s) AS stale
+            FROM users WHERE telegram_user_id = %s AND dm_chat_id = %s FOR NO KEY UPDATE
+        """, (received_at, update_id, event.user_id, event.chat_id)).fetchone()
+        if user is not None and user["stale"]:
+            reply(cursor, update_id, event.chat_id, "Настройка рейтинга уже изменена более поздней командой.")
+            return
+        if user is not None:
+            cursor.execute("""
+                UPDATE users SET rating_choice_at = %s, rating_choice_update_id = %s WHERE id = %s
+            """, (received_at, update_id, user["id"]))
+        # Consent is given in current groups only. Either command withdraws it in groups the student left, so
+        # returning through the group link does not bring back an earlier consent, whatever order commands ran in.
+        changed = cursor.execute("""
+            WITH changed AS (
+                UPDATE memberships AS m SET rank_opt_in = %s AND m.state = 'active' AND m.role = 'student'
+                FROM users AS u
+                WHERE m.user_id = u.id AND u.telegram_user_id = %s AND u.dm_chat_id = %s
+                RETURNING m.state = 'active' AND m.role = 'student' AS current
+            )
+            SELECT count(*) AS total, count(*) FILTER (WHERE current) AS current FROM changed
+        """, (consent, event.user_id, event.chat_id)).fetchone()
+        if not changed["current" if consent else "total"]:
             text = "Сначала подключитесь к группе как студент."
         elif consent:
             text = "Ваш псевдоним может появиться в рейтинге ваших групп."

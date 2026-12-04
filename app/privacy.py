@@ -151,6 +151,8 @@ def erase_user(cursor: Cursor, user_id: UUID) -> bool:
     if not actor:
         return False
     lock_account(cursor, actor["telegram_user_id"])
+    # Before any send limit row: a digest send holds this lock while it waits for those rows.
+    lock_digest_ratings(cursor)
     user = cursor.execute("""
         SELECT telegram_user_id, dm_chat_id FROM users WHERE id = %s FOR UPDATE
     """, (user_id,)).fetchone()
@@ -184,7 +186,6 @@ def erase_user(cursor: Cursor, user_id: UUID) -> bool:
           telegram_id, str(user["dm_chat_id"] or telegram_id), user_id))
     cursor.execute("DELETE FROM telegram_send_limits WHERE chat_id IN (%s, %s)",
                    (user["telegram_user_id"], user["dm_chat_id"]))
-    lock_digest_ratings(cursor)
     cursor.execute("""
         UPDATE group_days AS day SET summary = jsonb_set(day.summary, '{rating}', (
             SELECT COALESCE(jsonb_agg(ranked.entry ORDER BY ranked.position), '[]'::jsonb)

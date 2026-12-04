@@ -237,7 +237,14 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(handle_reply_job(self.db, run_again(recovered), self.bot), "done")
         self.assertEqual([message["chat_id"] for message in self.bot.messages], [ADMIN])
 
-    def test_menu_of_a_deleted_course_is_not_sent(self):
+    def test_menu_is_sent_only_while_its_course_and_membership_last(self):
+        user = self.db.execute("INSERT INTO users (telegram_user_id, dm_chat_id) VALUES (%s, %s) RETURNING id",
+                               (ADMIN, ADMIN)).fetchone()["id"]
+        member = self.db.execute("""
+            INSERT INTO memberships (group_id, user_id, role, alias)
+            SELECT group_id, %s, 'student', 'Участник меню' FROM courses WHERE id = %s RETURNING id
+        """, (user, COURSE)).fetchone()["id"]
+
         def menu(label, courses):
             with self.db.cursor() as cursor:
                 enqueue_delivery(cursor, f"tg-test-reply-{label}", "telegram_reply",
@@ -247,6 +254,11 @@ class OnboardingTests(unittest.TestCase):
         # A menu enqueued after its course was deleted is skipped at send time.
         self.assertEqual(handle_reply_job(self.db, menu("deleted", [str(uuid4())]), self.bot), "done")
         self.assertEqual(self.bot.messages, [])
+        # A member who left the group while the menu waited for a send slot does not receive its questions.
+        self.db.execute("UPDATE memberships SET state = 'removed' WHERE id = %s", (member,))
+        self.assertEqual(handle_reply_job(self.db, menu("left", [str(COURSE)]), self.bot), "done")
+        self.assertEqual(self.bot.messages, [])
+        self.db.execute("UPDATE memberships SET state = 'active' WHERE id = %s", (member,))
         self.assertEqual(handle_reply_job(self.db, menu("live", [str(COURSE)]), self.bot), "done")
         self.assertEqual(self.bot.messages, [{"chat_id": ADMIN, "text": "Выберите билет."}])
 
@@ -311,6 +323,28 @@ class OnboardingTests(unittest.TestCase):
         restored = self.queue_reply("restored", GROUP_CHAT)
         self.assertEqual(handle_reply_job(self.db, restored, self.bot), "done")
         self.assertEqual([message["chat_id"] for message in self.bot.messages], [GROUP_CHAT])
+
+    def test_a_postponed_private_message_still_reopens_the_chat(self):
+        self.bot.send_error = TelegramError(403)
+        self.assertEqual(handle_reply_job(self.db, self.queue_reply("private-forbidden", ADMIN), self.bot), "failed")
+        self.bot.send_error = None
+
+        class Offline(FakeBot):
+            @property
+            def username(self):
+                raise TelegramError(502)
+
+        update_id = next(self.next_id)
+        self.update_ids.append(update_id)
+        telegram_webhook(Update(update_id=update_id, message={
+            "chat": {"type": "private", "id": ADMIN}, "from": {"id": ADMIN, "is_bot": False},
+            "text": "/start@bilet_test_bot",
+        }), "test-secret")
+        # The command waits for Telegram, but the message already shows that the chat is open again.
+        self.assertEqual(handle_update_job(self.db, claim_job(self.db, ("telegram_update",), 60), Offline()), "queued")
+        restored = self.queue_reply("private-restored", ADMIN)
+        self.assertEqual(handle_reply_job(self.db, restored, self.bot), "done")
+        self.assertEqual([message["chat_id"] for message in self.bot.messages], [ADMIN])
 
 
 

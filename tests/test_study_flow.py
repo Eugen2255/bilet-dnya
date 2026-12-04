@@ -191,6 +191,85 @@ class StudyFlowTests(unittest.TestCase):
         self.assertIsNone(self.db.execute("SELECT id FROM attempts WHERE assignment_id = %s",
                                           (assignment_id,)).fetchone())
 
+    def rank_opt_in(self):
+        return self.db.execute("SELECT rank_opt_in FROM memberships WHERE user_id = %s", (STUDENT,)).fetchone()["rank_opt_in"]
+
+    def test_rating_off_also_covers_groups_the_student_left(self):
+        # The student left the group with the rating on. Returning through the group link keeps the flag,
+        # so a refusal sent meanwhile must clear it.
+        self.db.execute("UPDATE memberships SET rank_opt_in = true, state = 'removed' WHERE user_id = %s", (STUDENT,))
+        self.addCleanup(self.db.execute, "UPDATE memberships SET rank_opt_in = false, state = 'active' WHERE user_id = %s",
+                        (STUDENT,))
+        self.message(STUDENT_CHAT, "/rating off")
+        self.assertIn("скрыт", self.bot.messages[-1]["text"])
+        self.assertFalse(self.rank_opt_in())
+        # Consent is given only in groups the student is in.
+        self.message(STUDENT_CHAT, "/rating on")
+        self.assertIn("Сначала подключитесь", self.bot.messages[-1]["text"])
+        self.assertFalse(self.rank_opt_in())
+
+    def test_private_command_with_any_bot_name_is_handled_without_a_bot_lookup(self):
+        class Offline(FakeTelegram):
+            @property
+            def username(self):
+                # A failed lookup used to postpone the command, so a later /rating off could run first.
+                raise TelegramError()
+
+        self.bot = Offline()
+        self.addCleanup(self.db.execute, "UPDATE memberships SET rank_opt_in = false WHERE user_id = %s", (STUDENT,))
+        self.message(STUDENT_CHAT, "/rating@another_bot on")
+        self.assertIn("может появиться", self.bot.messages[-1]["text"])
+        self.assertTrue(self.rank_opt_in())
+        self.message(STUDENT_CHAT, "/rating@bilet_test_bot off")
+        self.assertFalse(self.rank_opt_in())
+
+    def test_a_rating_command_retried_after_a_later_one_does_not_undo_it(self):
+        self.addCleanup(self.db.execute, "UPDATE memberships SET rank_opt_in = false WHERE user_id = %s", (STUDENT,))
+        earlier = Update(update_id=next(self.sequence), message={
+            "chat": {"type": "private", "id": STUDENT_CHAT}, "from": {"id": STUDENT_CHAT}, "text": "/rating on",
+        })
+        store_update(self.db, earlier)
+        # The worker stops while handling /rating on, and the student sends /rating off meanwhile.
+        stalled = self.claim(("telegram_update",))
+        self.message(STUDENT_CHAT, "/rating off")
+        self.assertIn("скрыт", self.bot.messages[-1]["text"])
+        # The lease of the stalled command expires and it runs again after the later one.
+        self.db.execute("UPDATE jobs SET lease_until = clock_timestamp() - interval '1 second' WHERE id = %s",
+                        (stalled.id,))
+        retried = self.claim(("telegram_update",))
+        self.assertEqual(retried.id, stalled.id)
+        self.assertEqual(handle_update_job(self.db, retried, self.bot), "done")
+        self.send_all()
+        self.assertIn("более поздней командой", self.bot.messages[-1]["text"])
+        self.assertFalse(self.rank_opt_in())
+
+    def test_a_later_rating_on_keeps_consent_out_of_groups_the_student_left(self):
+        left = self.db.execute("""
+            INSERT INTO study_groups (telegram_chat_id, title) VALUES (-1009000002099, 'Прежняя группа') RETURNING id
+        """).fetchone()["id"]
+        self.addCleanup(self.db.execute, "DELETE FROM study_groups WHERE id = %s", (left,))
+        self.addCleanup(self.db.execute, "UPDATE memberships SET rank_opt_in = false WHERE user_id = %s", (STUDENT,))
+        self.db.execute("""
+            INSERT INTO memberships (group_id, user_id, role, alias, state, rank_opt_in)
+            VALUES (%s, %s, 'student', 'Прежний участник', 'removed', true)
+        """, (left, STUDENT))
+        earlier = Update(update_id=next(self.sequence), message={
+            "chat": {"type": "private", "id": STUDENT_CHAT}, "from": {"id": STUDENT_CHAT}, "text": "/rating off",
+        })
+        store_update(self.db, earlier)
+        # /rating off stalls, /rating on runs, and then the stale refusal is skipped.
+        stalled = self.claim(("telegram_update",))
+        self.message(STUDENT_CHAT, "/rating on")
+        self.db.execute("UPDATE jobs SET lease_until = clock_timestamp() - interval '1 second' WHERE id = %s",
+                        (stalled.id,))
+        self.assertEqual(handle_update_job(self.db, self.claim(("telegram_update",)), self.bot), "done")
+        self.send_all()
+        self.assertIn("более поздней командой", self.bot.messages[-1]["text"])
+        flags = {row["state"]: row["rank_opt_in"] for row in self.db.execute(
+            "SELECT state, rank_opt_in FROM memberships WHERE user_id = %s", (STUDENT,)).fetchall()}
+        # The latest command gives consent in the current group only. The group the student left stays without it.
+        self.assertEqual(flags, {"active": True, "removed": False})
+
     def test_answer_and_result_recovery(self):
         self.message(STUDENT_CHAT, "/rating on")
         self.assertIn("может появиться", self.bot.messages[-1]["text"])

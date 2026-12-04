@@ -192,6 +192,13 @@ def invite_teacher(group_id: UUID, payload: Invite, db: Database, user: Writer):
     require_member(db, user.user_id, group_id, ORGANIZER)
     name = get_bot_name()
     with db.transaction(), db.cursor() as cursor:
+        # Looking up the bot name can take seconds. Check the role again and hold it until the link is stored,
+        # so an organizer whose access was revoked meanwhile cannot issue it.
+        if cursor.execute("""
+            SELECT 1 FROM memberships WHERE user_id = %s AND group_id = %s AND state = 'active'
+                AND role = 'organizer' FOR SHARE
+        """, (user.user_id, group_id)).fetchone() is None:
+            raise ApiError("FORBIDDEN", "Недостаточно прав для этого действия.", 403)
         target = cursor.execute("""
             SELECT id FROM memberships WHERE id = %s AND group_id = %s AND role = 'student'
                 AND state = 'active' FOR NO KEY UPDATE

@@ -241,6 +241,30 @@ class WorkerTests(unittest.TestCase):
             schedule_courses(self.db, EVENING + timedelta(minutes=10))
             self.assertEqual(self.digest_job(), {"state": "queued", "run_at": EVENING + timedelta(hours=1)})
 
+    def test_snapshot_of_an_opened_day_returns_after_its_evening(self):
+        other_days = [day for day in range(1, 8) if day != DAY.isoweekday()]
+        with self.db.transaction(force_rollback=True):
+            schedule_courses(self.db, MORNING - timedelta(hours=1))
+            self.assertIn("groupDayId", self.run_scheduled("morning", MORNING))
+            save_schedule(self.db, ORGANIZER, COURSE, {"weekdays": other_days})
+            self.assertEqual(self.run_scheduled("digest", EVENING), {"skipped": "non_study_day"})
+            # The organizer restores the day after its 20:00 snapshot. The day was opened, so the snapshot
+            # still runs and is published before midnight.
+            save_schedule(self.db, ORGANIZER, COURSE, {"weekdays": list(range(1, 8))})
+            restored = EVENING + timedelta(minutes=30)
+            schedule_courses(self.db, restored)
+            self.assertEqual(self.digest_job(), {"state": "queued", "run_at": EVENING})
+            self.assertIn("groupDayId", self.run_scheduled("digest", restored))
+            self.assertIsNotNone(self.db.execute("""
+                SELECT summary FROM group_days WHERE course_id = %s AND day = %s
+            """, (COURSE, DAY)).fetchone()["summary"])
+            self.assertIsNotNone(self.db.execute("""
+                SELECT id FROM jobs WHERE type = 'deliver_digest' AND payload->>'courseId' = %s AND payload->>'day' = %s
+            """, (str(COURSE), DAY.isoformat())).fetchone())
+            # The saved snapshot is not reopened again.
+            schedule_courses(self.db, restored + timedelta(minutes=1))
+            self.assertEqual(self.digest_job()["state"], "done")
+
     def test_snapshot_of_a_day_opened_before_a_pause_returns_after_the_resume(self):
         other_days = [day for day in range(1, 8) if day != DAY.isoweekday()]
         with self.db.transaction(force_rollback=True):

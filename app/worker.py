@@ -105,8 +105,8 @@ def process_membership_check(database_url: str, bot: BotAPI, stop: Event) -> dic
     # Without administrator rights the bot gets no chat_member updates, so a member who leaves keeps access.
     with open_connection(database_url) as connection:
         summary = reconcile_memberships(connection, bot, stop=stop)
-    logger.info("Membership check checked=%d removed=%d unverified=%d",
-                summary["checked"], summary["removed"], summary["unverified"])
+    logger.info("Membership check checked=%d removed=%d unverified=%d unreachable=%d",
+                summary["checked"], summary["removed"], summary["unverified"], summary["unreachable"])
     return summary
 
 
@@ -192,6 +192,7 @@ def run(
                                 membership_at = min(membership_at, monotonic() + 600)
                             elif membership_pending.result()["unverified"]:
                                 # Telegram did not confirm some members, for example after a timeout or a 429.
+                                # Groups the bot was removed from are not retried: the answer would not change.
                                 membership_at = min(membership_at, monotonic() + MEMBERSHIP_RETRY_SECONDS)
                             check_task(membership_pending, "Membership check")
                             membership_pending = None

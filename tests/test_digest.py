@@ -1,7 +1,9 @@
 import json
 import os
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from threading import Thread
+from time import monotonic, sleep
 from uuid import uuid4
 
 import psycopg
@@ -15,8 +17,9 @@ from app.progress import group_stats
 from app.queue import claim_job
 from app.schedule import delivery_payload
 from app.telegram.delivery import ready_delivery
-from app.telegram.jobs import handle_reply_job
+from app.telegram.jobs import handle_reply_job, handle_update_job
 from app.telegram.study import StudyEvent, set_rating
+from app.telegram.webhook import Update, store_update
 from test_study_flow import FakeTelegram
 from test_worker import COURSE
 
@@ -136,7 +139,7 @@ class DigestJobTests(unittest.TestCase):
                 # The text already names the member. Neither change may commit before Telegram answers.
                 with psycopg.connect(url, autocommit=True, row_factory=dict_row) as other:
                     rating_off = StudyEvent("rating", telegram_id, telegram_id, text="off")
-                    for change in (lambda cursor: set_rating(cursor, 900000000098, rating_off),
+                    for change in (lambda cursor: set_rating(cursor, 900000000098, rating_off, datetime.now(timezone.utc)),
                                    lambda cursor: erase_user(cursor, user)):
                         with test.assertRaises(psycopg.errors.LockNotAvailable), \
                                 other.transaction(), other.cursor() as cursor:
@@ -152,6 +155,81 @@ class DigestJobTests(unittest.TestCase):
                 other.transaction(), other.cursor() as cursor:
             cursor.execute("SET LOCAL lock_timeout = '1s'")
             self.assertTrue(erase_user(cursor, user))
+
+    def test_rating_and_deletion_wait_for_the_digest_before_locking_send_limits(self):
+        # A digest send holds the rating lock and then waits for send limit rows, which a parallel send to the
+        # same chat can hold. Consent and deletion must wait for the rating lock before they lock such a row.
+        url = os.environ["BILET_TEST_DATABASE_URL"]
+        rater, erased = 900000000096, 900000000094
+        users = {}
+        for telegram_id in (rater, erased):
+            users[telegram_id] = self.db.execute("""
+                INSERT INTO users (telegram_user_id, dm_chat_id) VALUES (%s, %s) RETURNING id
+            """, (telegram_id, telegram_id)).fetchone()["id"]
+            self.db.execute("""
+                INSERT INTO memberships (group_id, user_id, role, alias, rank_opt_in)
+                VALUES (%s, %s, 'student', %s, true)
+            """, (self.course["group_id"], users[telegram_id], f"Участник-{telegram_id}"))
+            # The chat wrote to the bot an hour ago, so a new message would update this row.
+            self.db.execute("""
+                INSERT INTO telegram_send_limits (chat_id, last_reachable_at)
+                VALUES (%s, clock_timestamp() - interval '1 hour')
+            """, (telegram_id,))
+        self.addCleanup(self.db.execute, "DELETE FROM users WHERE telegram_user_id = ANY (%s)", ([rater, erased],))
+        self.addCleanup(self.db.execute, "DELETE FROM telegram_send_limits WHERE chat_id = ANY (%s)",
+                        ([rater, erased],))
+        update_id = 900000000095
+        self.addCleanup(self.db.execute, "DELETE FROM jobs WHERE key LIKE %s", (f"telegram_%:{update_id}%",))
+        self.addCleanup(self.db.execute, "DELETE FROM telegram_updates WHERE update_id = %s", (update_id,))
+        store_update(self.db, Update(update_id=update_id, message={
+            "chat": {"type": "private", "id": rater}, "from": {"id": rater}, "text": "/rating off",
+        }))
+        rating_job = claim_job(self.db, ("telegram_update",), 60)
+        self.assertEqual(rating_job.payload["updateId"], update_id)
+        self.db.execute("UPDATE telegram_send_limits SET next_send_at = clock_timestamp() WHERE chat_id IN (0, %s)",
+                        (self.course["telegram_chat_id"],))
+        self.schedule(count=2)
+        delivery = claim_job(self.db, ("deliver_digest",), 30)
+        results = {}
+
+        def rate():
+            with psycopg.connect(url, autocommit=True, row_factory=dict_row) as other:
+                results["rating"] = handle_update_job(other, rating_job, FakeTelegram())
+
+        def erase():
+            with psycopg.connect(url, autocommit=True, row_factory=dict_row) as other, \
+                    other.transaction(), other.cursor() as cursor:
+                results["deletion"] = erase_user(cursor, users[erased])
+
+        threads = [Thread(target=rate), Thread(target=erase)]
+        test = self
+
+        class SlowTelegram(FakeTelegram):
+            def send(self, payload):
+                with psycopg.connect(url, autocommit=True, row_factory=dict_row) as probe:
+                    for waiting, thread in enumerate(threads, 1):
+                        thread.start()
+                        deadline = monotonic() + 5
+                        while probe.execute("""
+                            SELECT count(*) AS count FROM pg_locks
+                            WHERE locktype = 'advisory' AND classid = 76152401 AND objid = 1 AND NOT granted
+                        """).fetchone()["count"] < waiting:
+                            test.assertLess(monotonic(), deadline, "The handler did not wait for the digest")
+                            sleep(0.02)
+                    for telegram_id in (rater, erased):
+                        with probe.transaction():
+                            probe.execute("SELECT 1 FROM telegram_send_limits WHERE chat_id = %s FOR UPDATE NOWAIT",
+                                          (telegram_id,))
+                return super().send(payload)
+
+        self.assertEqual(handle_reply_job(self.db, delivery, SlowTelegram()), "done")
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(results, {"rating": "done", "deletion": True})
+        self.assertFalse(self.db.execute("""
+            SELECT rank_opt_in FROM memberships WHERE user_id = %s
+        """, (users[rater],)).fetchone()["rank_opt_in"])
+        self.assertIsNone(self.db.execute("SELECT id FROM users WHERE id = %s", (users[erased],)).fetchone())
 
     def test_failure_releases_the_numeric_digest(self):
         group_day, _ = self.schedule()

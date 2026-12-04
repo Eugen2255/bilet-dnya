@@ -33,12 +33,18 @@ def ready_delivery(cursor: Cursor, job: Job, username: str = "") -> Outbound | N
         if type(payload.get("chat_id")) is not int:
             return None
         if "courseIds" in payload:
-            # A /today menu enqueued around a course deletion must not show the deleted course.
+            # A /today menu enqueued around a course deletion must not show the deleted course, and a member
+            # who has left the group in the meantime must not receive its questions.
             courses = payload["courseIds"]
             if not isinstance(courses, list) or not all(isinstance(course, str) for course in courses):
                 return None
-            present = cursor.execute("SELECT count(*) AS count FROM courses WHERE id::text = ANY (%s)",
-                                     (courses,)).fetchone()["count"]
+            present = cursor.execute("""
+                SELECT count(*) AS count FROM courses AS c
+                WHERE c.id::text = ANY (%s) AND EXISTS (
+                    SELECT 1 FROM memberships AS m JOIN users AS u ON u.id = m.user_id
+                    WHERE m.group_id = c.group_id AND m.state = 'active' AND u.dm_chat_id = %s
+                )
+            """, (courses, payload["chat_id"])).fetchone()["count"]
             if present != len(set(courses)):
                 return None
             payload = {key: value for key, value in payload.items() if key != "courseIds"}

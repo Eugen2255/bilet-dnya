@@ -112,17 +112,22 @@ def schedule_courses(connection: Connection, now: datetime) -> None:
                                                         '{"skipped": "non_study_day"}'::jsonb,
                                                         '{"skipped": "started_after_morning"}'::jsonb)
                                     AND NOT EXISTS (SELECT 1 FROM group_days WHERE course_id = %s AND day = %s))
-                                -- The snapshot returns for a day that was opened or whose morning has just
-                                -- returned. A paused course still records it, so it is not skipped as unavailable.
+                                -- The snapshot returns for a day whose morning has just returned. A paused course
+                                -- still records it, so it is not skipped as unavailable.
                                 OR (jobs.type = 'digest'
                                     AND jobs.result IN ('{"skipped": "non_study_day"}'::jsonb,
                                                         '{"skipped": "started_after_morning"}'::jsonb)
-                                    AND (EXISTS (SELECT 1 FROM group_days
-                                                 WHERE course_id = %s AND day = %s AND summary IS NULL)
-                                        OR EXISTS (SELECT 1 FROM jobs AS morning
-                                                   WHERE morning.key = %s AND morning.state IN ('queued', 'running'))))))
+                                    AND EXISTS (SELECT 1 FROM jobs AS morning
+                                                WHERE morning.key = %s AND morning.state IN ('queued', 'running')))))
+                            -- A day that was opened keeps its snapshot until the day ends, even when its weekday
+                            -- returns after the evening. Saving the snapshot changes the result, so it runs once.
+                            OR (jobs.type = 'digest' AND jobs.state = 'done'
+                                AND jobs.result IN ('{"skipped": "non_study_day"}'::jsonb,
+                                                    '{"skipped": "started_after_morning"}'::jsonb)
+                                AND EXISTS (SELECT 1 FROM group_days
+                                            WHERE course_id = %s AND day = %s AND summary IS NULL))
                     """, (f"{job_type}:{course['id']}:{day}", job_type, payload, due, now < window.evening,
-                          course["id"], day, course["id"], day, f"morning:{course['id']}:{day}"))
+                          course["id"], day, f"morning:{course['id']}:{day}", course["id"], day))
                 if offset:
                     break
 

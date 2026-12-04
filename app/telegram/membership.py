@@ -1,5 +1,6 @@
 import argparse
 import os
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import Event
@@ -19,6 +20,10 @@ from app.telegram.api import BotAPI, TelegramError
 ADMINS = {"administrator", "creator"}
 RECONCILE_BATCH_SIZE = 100
 MIN_CHECK_INTERVAL = 0.1
+# Telegram answers getChatMember with 403 Forbidden when the bot was removed from the group. Repeating the check
+# does not help, so such members are reported apart from the unverified. Other errors, including a 400 after the
+# group became a supergroup, stay unverified.
+FORBIDDEN = 403
 LOST_RIGHTS = ("Бот больше не администратор группы «{title}». Без этих прав Telegram не сообщает боту, "
                "что участник вышел из группы, и бывшие участники сохраняют доступ к курсу. "
                "Верните боту права администратора.")
@@ -136,8 +141,9 @@ def reconcile_memberships(connection: Connection, bot: BotAPI, *, stop: Event | 
     """Revoke access of linked members who are no longer in their Telegram group.
 
     The worker runs it daily and stops it early through stop. Restoration runs it before switching databases.
+    Members of groups the bot can no longer query keep their access and are counted as unreachable.
     """
-    summary = {"checked": 0, "removed": 0, "unverified": 0}
+    summary = {"checked": 0, "removed": 0, "unverified": 0, "unreachable": 0}
     last = UUID(int=0)
 
     def pause(seconds: float) -> bool:
@@ -164,14 +170,15 @@ def reconcile_memberships(connection: Connection, bot: BotAPI, *, stop: Event | 
                     return summary
                 chat_id, user_id = row["telegram_chat_id"], row["telegram_user_id"]
                 at = datetime.now(timezone.utc).replace(microsecond=0)
+                unreachable = False
                 try:
                     present = membership_status(bot.get_member(chat_id, user_id))
                 except TelegramError as error:
                     if error.code == 429 and pause(error.retry_after or 5):
                         return summary
-                    present = None
+                    present, unreachable = None, error.code == FORBIDDEN
                 if present is None:
-                    summary["unverified"] += 1
+                    summary["unreachable" if unreachable else "unverified"] += 1
                 else:
                     summary["checked"] += 1
                     # A present member keeps their state. Recording that snapshot would only advance the event
@@ -212,6 +219,9 @@ def main() -> None:
                 raise SystemExit(str(error)) from None
         summary = reconcile_memberships(connection, BotAPI(token))
     print(" ".join(f"{key}={value}" for key, value in summary.items()))
+    if summary["unreachable"]:
+        print(f"{summary['unreachable']} members were not checked: the bot has no access to their groups. "
+              "They keep access until the bot is returned to the group.", file=sys.stderr)
     if summary["unverified"]:
         raise SystemExit(1)
 

@@ -130,5 +130,12 @@ SELECT NOT EXISTS (
     \ir migrations/014_import_errors.sql
     INSERT INTO schema_migrations (version) VALUES ('014_import_errors');
 \endif
+SELECT NOT EXISTS (
+    SELECT FROM schema_migrations WHERE version = '015_rating_choice'
+) AS apply_015_rating_choice \gset
+\if :apply_015_rating_choice
+    \ir migrations/015_rating_choice.sql
+    INSERT INTO schema_migrations (version) VALUES ('015_rating_choice');
+\endif
 
 COMMIT;

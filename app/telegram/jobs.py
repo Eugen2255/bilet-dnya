@@ -5,7 +5,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from app.operations import mark_delivered, record_error
-from app.privacy import digest_ratings_held, lock_account
+from app.privacy import digest_ratings_held, lock_account, lock_digest_ratings
 from app.queue import Job
 from app.telegram.api import BotAPI, TelegramError
 from app.telegram.delivery import ready_delivery
@@ -89,8 +89,6 @@ def handle_update_job(connection: Connection, job: Job, bot: BotAPI) -> str:
     try:
         if command is not None:
             action = prepare_action(connection, bot, command)
-        elif event and event.addressed_to and event.addressed_to.casefold() != bot.username.casefold():
-            event = None
     except TelegramError as failure:
         error = failure
 
@@ -104,6 +102,10 @@ def handle_update_job(connection: Connection, job: Job, bot: BotAPI) -> str:
             SELECT 1 FROM telegram_updates WHERE update_id = %s AND state = 'received'
         """, (update_id,)).fetchone() is None:
             return finish_job(cursor, job, "done", {"skipped": "update_unavailable"})
+        if event is not None and event.kind == "rating":
+            # A digest send holds this lock while it waits for send limit rows. Taking it before the chat's row,
+            # as the send does, keeps /rating, the digest and a parallel send to this chat from deadlocking.
+            lock_digest_ratings(cursor)
         chat_id = reachable_chat(update["payload"])
         if action is not None and action.kind == "issue_bind":
             chat_id = command.chat_id

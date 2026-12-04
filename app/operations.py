@@ -91,15 +91,6 @@ def purge_expired(connection: Connection, storage: Path | None, *, as_of: dateti
     with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
         now = as_of or cursor.execute("SELECT statement_timestamp() AS now").fetchone()["now"]
         # Free-form feedback can echo a submitted answer. Keep numeric and rubric-key results.
-        cursor.execute("""
-            UPDATE appeals AS review SET result = (review.result - 'feedback' - 'errors') ||
-                jsonb_build_object('errorCount', CASE WHEN jsonb_typeof(review.result->'errors') = 'array'
-                    THEN jsonb_array_length(review.result->'errors') ELSE 0 END)
-            FROM attempts AS p, assignments AS a, courses AS c
-            WHERE review.attempt_id = p.id AND p.assignment_id = a.id AND a.course_id = c.id
-                AND c.exam_date + 7 <= (%s::timestamptz AT TIME ZONE COALESCE(c.timezone, 'UTC'))::date
-                AND review.result ?| ARRAY['feedback', 'errors']
-        """, (now,))
         scrubbed = cursor.execute("""
             UPDATE attempts AS p SET body = NULL,
                 status = CASE WHEN p.status = 'submitted' THEN 'failed' ELSE p.status END,
@@ -111,6 +102,17 @@ def purge_expired(connection: Connection, storage: Path | None, *, as_of: dateti
                 AND c.exam_date + 7 <= (%s::timestamptz AT TIME ZONE COALESCE(c.timezone, 'UTC'))::date
                 AND (p.body IS NOT NULL OR p.result ?| ARRAY['feedback', 'errors'])
         """, (now,)).rowcount
+        # Appeals are scrubbed after their answers. An appeal finished while the answers were scrubbed has its
+        # result by now, and a later one finds the answer gone.
+        cursor.execute("""
+            UPDATE appeals AS review SET result = (review.result - 'feedback' - 'errors') ||
+                jsonb_build_object('errorCount', CASE WHEN jsonb_typeof(review.result->'errors') = 'array'
+                    THEN jsonb_array_length(review.result->'errors') ELSE 0 END)
+            FROM attempts AS p, assignments AS a, courses AS c
+            WHERE review.attempt_id = p.id AND p.assignment_id = a.id AND a.course_id = c.id
+                AND c.exam_date + 7 <= (%s::timestamptz AT TIME ZONE COALESCE(c.timezone, 'UTC'))::date
+                AND review.result ?| ARRAY['feedback', 'errors']
+        """, (now,))
         courses = cursor.execute("""
             SELECT id FROM courses WHERE exam_date + 30 <= (%s::timestamptz AT TIME ZONE COALESCE(timezone, 'UTC'))::date
             ORDER BY id FOR UPDATE
@@ -176,6 +178,8 @@ def replay_restored(connection: Connection, path: Path, *, allow_unbound_ledger:
         cursor.execute("DELETE FROM web_sessions")
         cursor.execute("DELETE FROM web_rate_limits")
         cursor.execute("DELETE FROM deletion_requests")
+        # A /rating off sent after the dump is not in the ledger. Publication needs a new /rating on.
+        cursor.execute("UPDATE memberships SET rank_opt_in = false WHERE rank_opt_in")
     # The dump can hold answers and courses that expired after it was made. Remove them before the switch,
     # so they are not served until the worker's first maintenance pass. The upload folder is shared with the
     # running service, whose database can still use an import the dump has expired, so files stay. Uploads
@@ -219,6 +223,9 @@ def main() -> None:
     args = parser.parse_args()
     if args.allow_unbound_ledger and args.operation != "replay-restored":
         parser.error("--allow-unbound-ledger requires replay-restored")
+    if args.operation == "replay-restored" and not args.database_name:
+        # Without a name the replay would cancel queued deliveries and sign everyone out of the live database.
+        parser.error("replay-restored requires --database-name of the restored copy")
     load_dotenv()
     path = ledger_path()
     if args.operation == "init-ledger":
